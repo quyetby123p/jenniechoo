@@ -23,9 +23,6 @@
     "pancake_fetch_error_notify_cooldown_minutes": 15
   },
   "pancake": {
-    "detail_fetch": {
-      "enabled": true
-    },
     "order_id_paths": ["id"],
     "order_code_paths": ["custom_id", "display_id", "code"],
     "order_created_ts_paths": ["inserted_at_timestamp", "created_at_timestamp"],
@@ -37,8 +34,6 @@
       "variation_info.product_id",
       "variation_info.sku",
       "variation_info.code",
-      "variation_info.display_id",
-      "variation_info.product_display_id",
       "sku",
       "code"
     ],
@@ -75,6 +70,26 @@
     ],
     "payment_method_deposit_keywords": ["coc", "deposit"],
     "payment_method_cod_keywords": ["cod", "thu ho", "cash on delivery"],
+    "dropo_landing_rule": {
+      "enabled": true,
+      "note_paths": ["note", "note_internal", "internal_note", "noteInternal"],
+      "source_markers": ["Dropo landing"],
+      "order_status_value": "DRAFT",
+      "need_sale_value": true,
+      "config_fee_value": 1
+    },
+    "auto_confirm_after_stock": {
+      "enabled": true,
+      "from_status": 17,
+      "target_status": 1,
+      "update_endpoint": {
+        "method": "PUT",
+        "path": "/shops/{shop_id}/orders/{order_id}",
+        "status_field": "status",
+        "verify_after_update": true,
+        "extra_payload": {}
+      }
+    },
     "print_note_sync": {
       "enabled": true,
       "template": "{thai_duong_order_uid}",
@@ -157,15 +172,6 @@
       "method": "POST",
       "path": "/api/v1/orders"
     },
-    "order_update_endpoint": {
-      "base_url_env": "THAI_DUONG_API_BASE_URL",
-      "token_env": "THAI_DUONG_API_TOKEN",
-      "token_header": "Authorization",
-      "token_prefix": "Bearer ",
-      "method": "PUT",
-      "path": "/api/v1/orders/{order_id}",
-      "use_session_login": false
-    },
     "sale_status_sync": {
       "enabled": true,
       "order_id_paths": ["id", "data.id", "data.data.id", "data.order.id", "result.id"],
@@ -176,10 +182,22 @@
       "order_confirm_status_value": "",
       "need_sale_field": "isNeedSale",
       "need_sale_value": false,
+      "config_fee_field": "configFee",
+      "config_fee_value": 0,
       "update_endpoint": {
         "base_url_env": "THAI_DUONG_API_BASE_URL",
         "method": "PUT",
         "path": "/api/v1/orders/update-status-order/{order_id}",
+        "use_session_login": true,
+        "login_path": "/api/v1/auth/login"
+      }
+    },
+    "payment_sync": {
+      "enabled": true,
+      "update_endpoint": {
+        "base_url_env": "THAI_DUONG_API_BASE_URL",
+        "method": "PUT",
+        "path": "/api/v1/orders/{order_id}",
         "use_session_login": true,
         "login_path": "/api/v1/auth/login"
       }
@@ -207,10 +225,9 @@
       "cod_amount_path": "cod",
       "need_sale_confirm_path": "isNeedSale",
       "need_sale_confirm_value": false,
-      "dropo_need_sale_confirm_value": true,
+      "config_fee_path": "configFee",
       "order_status_path": "orderStatus",
       "order_status_value": "SALE_CONFIRM",
-      "dropo_order_status_value": "DRAFT",
       "items_path": "products",
       "note_path": "note",
       "copy_from_order": {
