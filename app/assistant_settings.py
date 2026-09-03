@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import os
+import re
 
 from dotenv import load_dotenv
 
@@ -42,6 +43,14 @@ class AssistantSettings:
     gmail_query_default: str
     sheets_spreadsheet_id: str
     sheets_gid: int
+    internal_qa_enabled: bool = True
+    fb_reconcile_enabled: bool = False
+    fb_reconcile_sheet_id: str = "11CFuyMjJixR-rMQk0haoFqec8R6j45z5LG74pVX47dE"
+    fb_reconcile_jc_ad_account_id: str = ""
+    fb_reconcile_vayxa_ad_account_id: str = ""
+    fb_reconcile_card_last4: str = "3036"
+    fb_reconcile_date_window_days: int = 7
+    fb_reconcile_rounding_tolerance: int = 1
     tasks_enabled: bool = False
     task_group_chat_id: int = 0
     task_require_tag: bool = True
@@ -53,6 +62,7 @@ class AssistantSettings:
     task_weekly_summary_max_items: int = 5
     task_db_path: Path | None = None
     daily_task_checkin_enabled: bool = False
+    daily_task_local_scheduler_enabled: bool = True
     daily_task_morning_hour: int = 9
     daily_task_morning_minute: int = 0
     daily_task_evening_hour: int = 17
@@ -259,6 +269,7 @@ def load_assistant_settings(project_root: Path | None = None) -> AssistantSettin
     )
     openai_retry_backoff = _parse_retry_backoff(os.getenv("BOT3_OPENAI_RETRY_BACKOFF", "2,5"))
     openai_enabled = _parse_bool(os.getenv("BOT3_OPENAI_ENABLED", "1"), default=True)
+    internal_qa_enabled = _parse_bool(os.getenv("BOT3_INTERNAL_QA_ENABLED", "1"), default=True)
 
     google_oauth_client_id = os.getenv("BOT3_GOOGLE_OAUTH_CLIENT_ID", "").strip()
     google_oauth_client_secret = os.getenv("BOT3_GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
@@ -278,6 +289,26 @@ def load_assistant_settings(project_root: Path | None = None) -> AssistantSettin
         default=0,
         min_value=0,
         max_value=2_147_483_647,
+    )
+    fb_reconcile_enabled = _parse_bool(os.getenv("FB_RECONCILE_ENABLED", "0"), default=False)
+    fb_reconcile_sheet_id = (
+        os.getenv("FB_RECONCILE_SHEET_ID", "11CFuyMjJixR-rMQk0haoFqec8R6j45z5LG74pVX47dE").strip()
+        or "11CFuyMjJixR-rMQk0haoFqec8R6j45z5LG74pVX47dE"
+    )
+    fb_reconcile_jc_ad_account_id = os.getenv("FB_RECONCILE_JC_AD_ACCOUNT_ID", "").strip()
+    fb_reconcile_vayxa_ad_account_id = os.getenv("FB_RECONCILE_VAYXA_AD_ACCOUNT_ID", "").strip()
+    fb_reconcile_card_last4 = re.sub(r"\D", "", os.getenv("FB_RECONCILE_CARD_LAST4", "3036"))[-4:]
+    fb_reconcile_date_window_days = _parse_int(
+        os.getenv("FB_RECONCILE_DATE_WINDOW_DAYS", "7"),
+        default=7,
+        min_value=0,
+        max_value=31,
+    )
+    fb_reconcile_rounding_tolerance = _parse_int(
+        os.getenv("FB_RECONCILE_ROUNDING_TOLERANCE", "1"),
+        default=1,
+        min_value=0,
+        max_value=100000,
     )
     tasks_enabled = _parse_bool(os.getenv("BOT3_TASKS_ENABLED", "0"), default=False)
     task_group_chat_id = _parse_optional_int(os.getenv("BOT3_TASK_GROUP_CHAT_ID", ""), default=0)
@@ -312,6 +343,10 @@ def load_assistant_settings(project_root: Path | None = None) -> AssistantSettin
         max_value=20,
     )
     daily_task_checkin_enabled = _parse_bool(os.getenv("BOT3_DAILY_TASK_CHECKIN_ENABLED", "0"), default=False)
+    daily_task_local_scheduler_enabled = _parse_bool(
+        os.getenv("BOT3_DAILY_TASK_LOCAL_SCHEDULER_ENABLED", "1"),
+        default=True,
+    )
     daily_task_morning_hour = _parse_int(
         os.getenv("BOT3_DAILY_TASK_MORNING_HOUR", "9"),
         default=9,
@@ -396,6 +431,14 @@ def load_assistant_settings(project_root: Path | None = None) -> AssistantSettin
         gmail_query_default=gmail_query_default,
         sheets_spreadsheet_id=sheets_spreadsheet_id,
         sheets_gid=sheets_gid,
+        internal_qa_enabled=internal_qa_enabled,
+        fb_reconcile_enabled=fb_reconcile_enabled,
+        fb_reconcile_sheet_id=fb_reconcile_sheet_id,
+        fb_reconcile_jc_ad_account_id=fb_reconcile_jc_ad_account_id,
+        fb_reconcile_vayxa_ad_account_id=fb_reconcile_vayxa_ad_account_id,
+        fb_reconcile_card_last4=fb_reconcile_card_last4,
+        fb_reconcile_date_window_days=fb_reconcile_date_window_days,
+        fb_reconcile_rounding_tolerance=fb_reconcile_rounding_tolerance,
         tasks_enabled=tasks_enabled,
         task_group_chat_id=task_group_chat_id,
         task_require_tag=task_require_tag,
@@ -407,6 +450,7 @@ def load_assistant_settings(project_root: Path | None = None) -> AssistantSettin
         task_weekly_summary_max_items=task_weekly_summary_max_items,
         task_db_path=task_db_path,
         daily_task_checkin_enabled=daily_task_checkin_enabled,
+        daily_task_local_scheduler_enabled=daily_task_local_scheduler_enabled,
         daily_task_morning_hour=daily_task_morning_hour,
         daily_task_morning_minute=daily_task_morning_minute,
         daily_task_evening_hour=daily_task_evening_hour,
