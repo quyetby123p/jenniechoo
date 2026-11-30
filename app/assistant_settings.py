@@ -44,7 +44,7 @@ class AssistantSettings:
     sheets_spreadsheet_id: str
     sheets_gid: int
     internal_qa_enabled: bool = True
-    fb_reconcile_enabled: bool = False
+    fb_reconcile_enabled: bool = True
     fb_reconcile_sheet_id: str = "1fpXeSkAtC1otiHVp-ziAfqIn2b7DDQbN57DxWr-AGRY"
     fb_reconcile_legacy_sheet_id: str = "11CFuyMjJixR-rMQk0haoFqec8R6j45z5LG74pVX47dE"
     fb_reconcile_jc_ad_account_id: str = ""
@@ -291,7 +291,7 @@ def load_assistant_settings(project_root: Path | None = None) -> AssistantSettin
         min_value=0,
         max_value=2_147_483_647,
     )
-    fb_reconcile_enabled = _parse_bool(os.getenv("FB_RECONCILE_ENABLED", "0"), default=False)
+    fb_reconcile_enabled = _parse_bool(os.getenv("FB_RECONCILE_ENABLED", "1"), default=True)
     fb_reconcile_sheet_id = os.getenv("FB_RECONCILE_SHEET_ID", "").strip()
     # Migrate the old auxiliary workbook even when a production secret still
     # contains its ID; the source of truth is the ADS tab in the main workbook.
