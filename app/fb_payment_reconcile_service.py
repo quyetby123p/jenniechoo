@@ -126,6 +126,7 @@ class ParsedInvoice:
     warning: str
     text_excerpt: str
     line_items: tuple[dict[str, Any], ...] = ()
+    card_last4: str = ""
 
 
 @dataclass(frozen=True)
@@ -148,6 +149,10 @@ class PaymentRow:
     def effective_date(self) -> date | None:
         return self.posting_date or self.transaction_date
 
+    @property
+    def card_last4(self) -> str:
+        return re.sub(r"\D", "", self.reference)[-4:]
+
 
 class FbPaymentReconcileService:
     """Read Facebook billing PDFs, match each invoice to one card payment, and write an audit trail."""
@@ -167,6 +172,68 @@ class FbPaymentReconcileService:
 
     def enabled(self) -> bool:
         return bool(self.settings.fb_reconcile_enabled)
+
+    def import_card_payments(self) -> dict[str, Any]:
+        """Import missing 3036/6278 rows from the two source tabs into ADS."""
+        source_id = str(self.settings.fb_card_payment_source_sheet_id or "").strip()
+        target_id = str(self.settings.fb_reconcile_sheet_id or "").strip()
+        if not source_id or not target_id:
+            raise ValueError("Thiếu spreadsheet nguồn hoặc spreadsheet đích cho lệnh Thanh toán thẻ.")
+        start_date = parse_date_value(self.settings.fb_card_payment_start_date) or date(2026, 10, 27)
+        pingpong = self.google.fetch_sheet_values(
+            spreadsheet_id=source_id,
+            sheet_name=self.settings.fb_card_payment_source_pingpong_sheet_name,
+            cell_range="A1:U2000",
+        )
+        airwallex = self.google.fetch_sheet_values(
+            spreadsheet_id=source_id,
+            sheet_name=self.settings.fb_card_payment_source_airwallex_sheet_name,
+            cell_range="A1:Z2000",
+        )
+        target = self.google.fetch_sheet_values(
+            spreadsheet_id=target_id,
+            sheet_name=self.settings.fb_card_payment_target_sheet_name,
+            cell_range="A1:Q5000",
+        )
+        source_rows = _extract_card_payment_rows(
+            pingpong.get("values", []) if isinstance(pingpong, dict) else [],
+            airwallex.get("values", []) if isinstance(airwallex, dict) else [],
+            start_date=start_date,
+        )
+        existing_keys, next_row = _existing_ads_payment_keys(
+            target.get("values", []) if isinstance(target, dict) else [],
+        )
+        new_rows: list[list[Any]] = []
+        counts = {"3036": 0, "6278": 0}
+        duplicate_count = 0
+        for item in sorted(source_rows, key=lambda row: (row["when"], row["card"], row["merchant"])):
+            key = _ads_payment_key(item["when"], item["amount"], item["card"], item["merchant"])
+            if key in existing_keys:
+                duplicate_count += 1
+                continue
+            existing_keys.add(key)
+            new_rows.append(_ads_payment_values(item))
+            card_last4 = re.sub(r"\D", "", item["card"])[-4:]
+            counts[card_last4] = counts.get(card_last4, 0) + 1
+        written_range = ""
+        if new_rows:
+            end_row = next_row + len(new_rows) - 1
+            written_range = f"A{next_row}:Q{end_row}"
+            self.google.update_sheet_values(
+                spreadsheet_id=target_id,
+                sheet_name=self.settings.fb_card_payment_target_sheet_name,
+                cell_range=written_range,
+                values=new_rows,
+            )
+        return {
+            "ok": True,
+            "source_start_date": start_date.isoformat(),
+            "source_rows": len(source_rows),
+            "written_rows": len(new_rows),
+            "duplicate_rows": duplicate_count,
+            "counts_by_card": counts,
+            "written_range": written_range,
+        }
 
     def new_draft(self, *, user_id: int, chat_id: int, period_text: str = "") -> dict[str, Any]:
         start, end = parse_period(period_text)
@@ -207,7 +274,9 @@ class FbPaymentReconcileService:
             account_hint=account_hint,
             jc_ad_account_id=self.settings.fb_reconcile_jc_ad_account_id,
             vayxa_ad_account_id=self.settings.fb_reconcile_vayxa_ad_account_id,
-            card_last4=self.settings.fb_reconcile_card_last4,
+            # The PDF may belong to either configured Facebook card. Keep the
+            # card filter narrow enough to exclude unrelated cards such as 4472.
+            card_last4=f"{self.settings.fb_reconcile_card_last4},6278",
         )
         invoices = [item for item in draft.get("invoices", []) if isinstance(item, dict)]
         parsed_rows = [dict(item) for item in parsed.line_items] or [invoice_to_dict(parsed)]
@@ -620,9 +689,11 @@ class FbPaymentReconcileService:
             # Filter by the configured card before validating row contents.
             # Other cards (for example 4472) are outside this reconciliation
             # job and may legitimately use a different/incomplete layout.
-            card_last4 = str(self.settings.fb_reconcile_card_last4 or "").strip()
+            configured_card = str(self.settings.fb_reconcile_card_last4 or "").strip()
+            allowed_cards = {card for card in (configured_card, "6278") if card}
             reference = _cell(row, indexes["reference"])
-            if card_last4 and not re.sub(r"\D", "", reference).endswith(card_last4):
+            row_card = re.sub(r"\D", "", reference)[-4:]
+            if allowed_cards and row_card not in allowed_cards:
                 continue
             payment_id = _cell(row, indexes["payment_id"]) or (f"legacy_row_{row_number}" if legacy_layout else "")
             amount = parse_decimal(_cell(row, indexes["amount"]))
@@ -638,7 +709,12 @@ class FbPaymentReconcileService:
                 errors.append(f"Dòng {row_number}: cần payment_id, amount và currency.")
                 continue
             effective_date = posting_date or tx_date
-            if period_start and period_end and effective_date and not (period_start <= effective_date <= period_end):
+            max_period_end = period_end
+            if row_card == "6278" and period_end:
+                max_period_end = period_end + timedelta(
+                    days=int(getattr(self.settings, "fb_reconcile_card_6278_date_grace_days", 1) or 0)
+                )
+            if period_start and max_period_end and effective_date and not (period_start <= effective_date <= max_period_end):
                 continue
             if period_start and period_end and not effective_date:
                 errors.append(f"Dòng {row_number}: thiếu ngày giao dịch/hạch toán.")
@@ -682,6 +758,7 @@ class FbPaymentReconcileService:
             payments,
             date_window_days=self.settings.fb_reconcile_date_window_days,
             rounding_tolerance=self.settings.fb_reconcile_rounding_tolerance,
+            card_6278_date_grace_days=getattr(self.settings, "fb_reconcile_card_6278_date_grace_days", 1),
         )
         for detail in details:
             detail["run_id"] = run_id
@@ -770,6 +847,7 @@ def parse_invoice_pdf(
     if report_rows:
         report_total = sum((parse_decimal(item.get("invoice_total")) or Decimal("0") for item in report_rows), Decimal("0"))
         report_dates = [str(item.get("invoice_date", "")) for item in report_rows if str(item.get("invoice_date", ""))]
+        report_cards = sorted({str(item.get("card_last4", "")) for item in report_rows if item.get("card_last4")})
         return ParsedInvoice(
             source_file=file_name,
             source_sha256=source_sha256,
@@ -782,6 +860,7 @@ def parse_invoice_pdf(
             warning=" ".join(warning_parts),
             text_excerpt=" ".join(text.split())[:500],
             line_items=tuple(report_rows),
+            card_last4=",".join(report_cards),
         )
 
     invoice_id = _extract_invoice_id(text)
@@ -816,6 +895,7 @@ def match_invoices(
     *,
     date_window_days: int,
     rounding_tolerance: Decimal,
+    card_6278_date_grace_days: int = 1,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     exceptions: list[dict[str, Any]] = []
     usable_invoices = [item for item in invoices if parse_decimal(item.get("invoice_total")) is not None]
@@ -845,7 +925,13 @@ def match_invoices(
     for idx, invoice in enumerate(usable_invoices):
         candidates[idx] = []
         for payment_index, payment in enumerate(payments):
-            candidate = _candidate_for(invoice, payment, date_window_days=date_window_days, tolerance=rounding_tolerance)
+            candidate = _candidate_for(
+                invoice,
+                payment,
+                date_window_days=date_window_days,
+                tolerance=rounding_tolerance,
+                card_6278_date_grace_days=card_6278_date_grace_days,
+            )
             if candidate:
                 candidate["payment_index"] = payment_index
                 candidates[idx].append(candidate)
@@ -876,7 +962,13 @@ def match_invoices(
     for invoice_index in sorted(assigned):
         invoice = usable_invoices[invoice_index]
         payment = payments[assigned[invoice_index]]
-        candidate = _candidate_for(invoice, payment, date_window_days=date_window_days, tolerance=rounding_tolerance) or {}
+        candidate = _candidate_for(
+            invoice,
+            payment,
+            date_window_days=date_window_days,
+            tolerance=rounding_tolerance,
+            card_6278_date_grace_days=card_6278_date_grace_days,
+        ) or {}
         details.append(_detail_for(invoice, payment, candidate, run_id=""))
 
     # Foreign-currency pairs without an entered FX rate are reported, never silently marked exact.
@@ -935,7 +1027,14 @@ def _is_facebook_merchant(value: Any) -> bool:
     return bool(re.search(r"(?:FACEBK|FACEBOOK|META)", merchant))
 
 
-def _candidate_for(invoice: dict[str, Any], payment: PaymentRow, *, date_window_days: int, tolerance: Decimal) -> dict[str, Any] | None:
+def _candidate_for(
+    invoice: dict[str, Any],
+    payment: PaymentRow,
+    *,
+    date_window_days: int,
+    tolerance: Decimal,
+    card_6278_date_grace_days: int = 1,
+) -> dict[str, Any] | None:
     if payment.merchant_name and not _is_facebook_merchant(payment.merchant_name):
         return None
     account = normalize_account(invoice.get("account"))
@@ -943,7 +1042,10 @@ def _candidate_for(invoice: dict[str, Any], payment: PaymentRow, *, date_window_
         return None
     invoice_date = parse_date_value(invoice.get("invoice_date"))
     payment_date = payment.effective_date
-    if invoice_date and payment_date and abs((payment_date - invoice_date).days) > date_window_days:
+    allowed_window = date_window_days
+    if payment.card_last4 == "6278":
+        allowed_window = min(allowed_window, max(0, int(card_6278_date_grace_days)))
+    if invoice_date and payment_date and abs((payment_date - invoice_date).days) > allowed_window:
         return None
     invoice_id = str(invoice.get("invoice_id", "")).strip().lower()
     searchable = " ".join([payment.payment_id, payment.description, payment.merchant_name, payment.reference, payment.note]).lower()
@@ -1122,6 +1224,143 @@ def totals_text(items: list[dict[str, Any]], *, amount_key: str, currency_key: s
     return "; ".join(f"{key}={decimal_text(value)}" for key, value in totals.items())
 
 
+def _extract_card_payment_rows(
+    pingpong_values: Any,
+    airwallex_values: Any,
+    *,
+    start_date: date,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    pingpong = pingpong_values if isinstance(pingpong_values, list) else []
+    airwallex = airwallex_values if isinstance(airwallex_values, list) else []
+
+    # Pingpong source: C clearing date, E/F transaction amount/currency,
+    # M card number, T merchant descriptor.
+    ping_header = next(
+        (index for index, row in enumerate(pingpong) if _normalize_header(_cell(row, 2)) == "clearing_date"),
+        0,
+    )
+    for row in pingpong[ping_header + 1 :]:
+        if not isinstance(row, list) or len(row) < 20:
+            continue
+        card = _cell(row, 12)
+        when = _parse_sheet_datetime(_cell(row, 2))
+        currency = normalize_currency(_cell(row, 5))
+        amount = parse_decimal(_cell(row, 4))
+        if not when or when.date() < start_date or not card.endswith("3036") or currency != "VND" or amount is None:
+            continue
+        usd = parse_decimal(_cell(row, 10)) if normalize_currency(_cell(row, 11)) == "USD" else None
+        rows.append({
+            "when": when,
+            "card": "532959***3036",
+            "amount": abs(amount),
+            "currency": "VND",
+            "usd": abs(usd) if usd is not None else None,
+            "merchant": _cell(row, 19),
+        })
+
+    # Airwallex source: I settled date, J status, P VND amount,
+    # T payment method/card text. Only Settled VND rows on **6278 are used.
+    air_header = next(
+        (index for index, row in enumerate(airwallex) if _normalize_header(_cell(row, 9)) == "status"),
+        0,
+    )
+    for row in airwallex[air_header + 1 :]:
+        if not isinstance(row, list) or len(row) < 20:
+            continue
+        when = _parse_sheet_datetime(_cell(row, 8))
+        status = _fold(_cell(row, 9)).lower()
+        amount = parse_decimal(_cell(row, 15))
+        card_source = _cell(row, 19)
+        currency = normalize_currency(_cell(row, 14)) or "VND"
+        if (
+            not when
+            or when.date() < start_date
+            or status != "settled"
+            or currency != "VND"
+            or "6278" not in re.sub(r"\D", "", card_source)
+            or amount is None
+        ):
+            continue
+        merchant = _cell(row, 25).split(",", 1)[0].strip() if len(row) > 25 else ""
+        rows.append({
+            "when": when,
+            "card": "Card: phan quang huy, **6278",
+            "amount": abs(amount),
+            "currency": "VND",
+            "usd": None,
+            "merchant": merchant,
+        })
+    return rows
+
+
+def _existing_ads_payment_keys(values: Any) -> tuple[set[str], int]:
+    rows = values if isinstance(values, list) else []
+    keys: set[str] = set()
+    last_nonempty = 9
+    for index, row in enumerate(rows):
+        if not isinstance(row, list) or not any(str(value or "").strip() for value in row):
+            continue
+        last_nonempty = max(last_nonempty, index + 1)
+        if index < INPUT_HEADER_ROW:
+            continue
+        when = _parse_sheet_datetime(_cell(row, 1))
+        card = _cell(row, 11)
+        merchant = _cell(row, 12)
+        amount = parse_decimal(_cell(row, 3))
+        if when and amount is not None and card:
+            keys.add(_ads_payment_key(when, amount, card, merchant))
+    return keys, max(last_nonempty + 1, INPUT_HEADER_ROW + 1)
+
+
+def _ads_payment_key(when: datetime, amount: Decimal, card: str, merchant: str) -> str:
+    return "|".join((when.strftime("%Y-%m-%d %H:%M"), decimal_text(amount), re.sub(r"\D", "", card)[-4:], merchant.strip().upper()))
+
+
+def _ads_payment_values(item: dict[str, Any]) -> list[Any]:
+    when = item["when"]
+    amount = item["amount"]
+    usd = item.get("usd")
+    fx_rate = (amount / usd) if usd else None
+    return [
+        "",
+        when.strftime("%m/%d/%Y %H:%M"),
+        "clear",
+        decimal_text(amount),
+        "VND",
+        "",
+        "",
+        "",
+        "",
+        decimal_text(usd) if usd is not None else "",
+        "USD" if usd is not None else "",
+        item["card"],
+        item.get("merchant", ""),
+        "",
+        "",
+        "DA_THAI",
+        decimal_text(fx_rate) if fx_rate is not None else "",
+    ]
+
+
+def _parse_sheet_datetime(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    for fmt in (
+        "%m/%d/%Y %H:%M",
+        "%m/%d/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%d/%m/%Y %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+    ):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
 def parse_period(raw: str) -> tuple[date | None, date | None]:
     value = " ".join(str(raw or "").strip().split())
     if not value:
@@ -1257,15 +1496,24 @@ def _extract_meta_report_rows(
         r"₫\s+\(VND\)\s+(?P<status>[^\n]+)$",
         flags=re.I,
     )
-    configured_last4 = re.sub(r"\D", "", str(card_last4 or ""))[-4:]
+    configured_cards: set[str] = set()
+    for raw_card in re.split(r"[,|/\s]+", str(card_last4 or "")):
+        digits = re.sub(r"\D", "", raw_card)
+        if digits:
+            configured_cards.add(digits[-4:])
     rows: list[dict[str, Any]] = []
     matches = list(wrapped_row_pattern.finditer(text))
+    report_card_last4 = ""
     if matches:
-        row_matches = [(match, match.group("transaction_id") + match.group("wrapped_id")) for match in matches if not configured_last4 or match.group("card_last4") == configured_last4]
+        row_matches = [
+            (match, match.group("transaction_id") + match.group("wrapped_id"))
+            for match in matches
+            if not configured_cards or match.group("card_last4") in configured_cards
+        ]
     else:
         report_card = re.search(r"phuong\s*thuc\s*thanh\s*toan[^\n]*?(\d{4})", _fold(text), flags=re.I)
         report_card_last4 = report_card.group(1) if report_card else ""
-        if configured_last4 and report_card_last4 != configured_last4:
+        if configured_cards and report_card_last4 and report_card_last4 not in configured_cards:
             return []
         row_matches = [(match, match.group("transaction_id")) for match in compact_row_pattern.finditer(text)]
     for match, transaction_id in row_matches:
@@ -1284,6 +1532,7 @@ def _extract_meta_report_rows(
             "invoice_total": decimal_text(amount),
             "parse_status": "OK",
             "warning": "",
+            "card_last4": match.groupdict().get("card_last4", "") or report_card_last4,
         })
     return rows
 
