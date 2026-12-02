@@ -44,9 +44,12 @@ COL_SYNC_STATUS = "Sync status"
 SKIP_PREFIX = "BỎ QUA"
 HANOI_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
-# Giá SALE của storefront Jennie Choo: tính theo từng sản phẩm, giảm 15% và
-# cắt phần lẻ THB để khớp cách hiển thị trên checkout (2,298 → giảm 344 → 1,954).
+# Giá SALE legacy của storefront/landing cũ: tính theo từng sản phẩm, giảm 15%.
+# Riêng storefront JC hiện tại có chương trình giảm toàn site; mức mới được
+# áp dụng theo nguồn đơn ở WEB_SALE_PERCENT bên dưới để không ảnh hưởng nguồn
+# Dropo/VAYXA khác.
 SALE_PERCENT = 15
+WEB_SALE_PERCENT = 25
 SALE_PRODUCT_CODES = frozenset({
     "JC-A-146", "JC-A-158", "JC-Q-158",
     "JC-V-145", "JC-V-123", "JC-V-236",
@@ -711,6 +714,21 @@ class DropoPancakeBridge:
             total += discount_thb * 100 * quantity
         return total
 
+    @classmethod
+    def _percent_discount_minor(cls, items: list[dict[str, Any]], percent: int) -> int:
+        """Tính giảm theo một tỷ lệ cố định trên mọi mã của storefront JC."""
+        total = 0
+        for item in items:
+            info = item.get("variation_info") or {}
+            retail_minor = cls._to_int(info.get("retail_price"))
+            quantity = cls._to_int(item.get("quantity"))
+            if retail_minor <= 0 or quantity <= 0:
+                continue
+            retail_thb = retail_minor // 100
+            discount_thb = retail_thb * int(percent) // 100
+            total += discount_thb * 100 * quantity
+        return total
+
     def _order_discount_minor(self, items: list[dict[str, Any]], total_minor: int) -> int:
         """Tính tổng giảm giá: tổng giá niêm yết trừ đi số khách trả.
 
@@ -738,7 +756,13 @@ class DropoPancakeBridge:
             return 0
         return discount
 
-    def _apply_item_discounts(self, items: list[dict[str, Any]], total_discount: int) -> None:
+    def _apply_item_discounts(
+        self,
+        items: list[dict[str, Any]],
+        total_discount: int,
+        *,
+        fixed_percent: int | None = None,
+    ) -> None:
         """Gắn giảm giá vào từng item để Pancake thực sự tính vào đơn.
 
         ``total_discount`` vẫn được giữ ở cấp đơn để audit, nhưng Pancake POS
@@ -748,6 +772,20 @@ class DropoPancakeBridge:
         """
         target = max(0, self._to_int(total_discount))
         if target <= 0:
+            return
+
+        if fixed_percent is not None:
+            for item in items:
+                info = item.get("variation_info") or {}
+                retail_minor = self._to_int(info.get("retail_price"))
+                quantity = self._to_int(item.get("quantity"))
+                if retail_minor <= 0 or quantity <= 0:
+                    continue
+                retail_thb = retail_minor // 100
+                unit_discount = retail_thb * int(fixed_percent) // 100 * 100
+                if unit_discount > 0:
+                    item["discount_each_product"] = unit_discount
+                    item["is_discount_percent"] = False
             return
 
         line_data: list[dict[str, int | dict[str, Any]]] = []
@@ -827,6 +865,18 @@ class DropoPancakeBridge:
             raise ValidationError(
                 f"không map được SKU nào từ {get('Selected SKUs', 'selected_skus')!r}"
             )
+
+        source_value = self._first_nonempty_cell(
+            row,
+            header,
+            "Nguồn",
+            "source",
+            "landing_url",
+            "Data source",
+            "Nguồn dữ liệu",
+            "nguon_du_lieu",
+        )
+        is_web_storefront = self._is_web_storefront_source(source_value)
 
         total_minor = self._to_minor(
             self._first_nonempty_cell(
@@ -909,12 +959,23 @@ class DropoPancakeBridge:
             else self._build_custom_id(get("Thời gian", "created_at", "time"), phone)
         )
 
-        total_discount = self._order_discount_minor(items, total_minor)
-        self._apply_item_discounts(items, total_discount)
         subtotal = sum(
             self._to_int(i.get("variation_info", {}).get("retail_price"))
             * self._to_int(i.get("quantity"))
             for i in items
+        )
+        if is_web_storefront:
+            # The independent JC storefront now applies 25% to every product.
+            # Derive the Dropo/Pancake discount from the catalog retail price,
+            # not from a potentially stale Sheet total, so COD and POS always
+            # receive the same amount the customer saw online.
+            total_discount = self._percent_discount_minor(items, WEB_SALE_PERCENT)
+        else:
+            total_discount = self._order_discount_minor(items, total_minor)
+        self._apply_item_discounts(
+            items,
+            total_discount,
+            fixed_percent=WEB_SALE_PERCENT if is_web_storefront else None,
         )
         # Nếu landing cũ chưa biết SALE hoặc khách sửa tổng tiền, vẫn ép giá
         # phải thu về đúng mức giảm tối thiểu của các mã SALE.
@@ -964,6 +1025,11 @@ class DropoPancakeBridge:
         # sẽ thay bằng ID nguồn đơn thật trong trường order_sources.
         payload["ads_source"] = str(self.config.order_source_name or "Dropo").strip() or "Dropo"
         return payload
+
+    @staticmethod
+    def _is_web_storefront_source(value: Any) -> bool:
+        raw = str(value or "").strip()
+        return bool(re.match(r"^https?://th\.jcdejc\.com(?:/|$)", raw, re.IGNORECASE))
 
     @classmethod
     def _is_online_paid_order(cls, row: list[Any], header: list[str]) -> bool:

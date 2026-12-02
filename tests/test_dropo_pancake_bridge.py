@@ -1281,6 +1281,32 @@ def test_bundle2_giam_dung_10_phan_tram():
     assert payload["total_price"] + payload["total_discount"] == 259800
 
 
+def test_web_storefront_giam_25_phan_tram_cho_moi_ma():
+    payload = priced_payload(
+        **{
+            "Nguồn": "https://th.jcdejc.com/?jcpost=1",
+            "Order value": "975",
+        }
+    )
+    assert gia_niem_yet(payload) == 259800
+    assert payload["total_discount"] == 64800
+    assert payload["total_price"] == 195000
+    assert payload["items"][0]["discount_each_product"] == 32400
+    assert payload["items"][0]["is_discount_percent"] is False
+
+
+def test_web_storefront_ap_dung_25_ca_voi_ma_sale_cu():
+    payload = sale_priced_payload(
+        **{
+            "Nguồn": "https://th.jcdejc.com/?jcpost=1",
+            "Order value": "1200",
+        }
+    )
+    assert payload["total_discount"] == 80000
+    assert payload["total_price"] == 240000
+    assert payload["items"][0]["discount_each_product"] == 40000
+
+
 def test_khuyen_mai_duoc_gan_vao_tung_dong_hang_de_pancake_tinh_dung():
     """Pancake cần discount_each_product để áp dụng giảm giá thực tế."""
     payload = priced_payload(**{"Order value": "2338"})
