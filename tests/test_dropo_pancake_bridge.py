@@ -136,6 +136,36 @@ class GeoFakePancake(FakePancake):
         }]
 
 
+class AmbiguousBangkokGeoFakePancake(GeoFakePancake):
+    def list_geo_districts(self, province_id: str, **_: Any) -> list[dict[str, Any]]:
+        return [{
+            "id": "66_R586",
+            "name": "ลาดพร้าว/ Lat Pharo",
+            "name_en": "ลาดพร้าว",
+            "postcode": [10230],
+            "province_id": province_id,
+        }]
+
+    def list_geo_communes(self, province_id: str, district_id: str, **_: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": "66_R0000094",
+                "name": "จรเข้บัว/ Chorakhe Bua",
+                "name_en": "จรเข้บัว",
+                "postcode": [10230],
+                "province_id": province_id,
+                "district_id": district_id,
+            },
+            {
+                "id": "66_R0000093",
+                "name": "ลาดพร้าว/ Lat Phrao",
+                "name_en": "ลาดพร้าว",
+                "postcode": [10230],
+                "province_id": province_id,
+                "district_id": district_id,
+            },
+        ]
+
 def build_bridge(
     values: list[list[Any]],
     *,
@@ -199,6 +229,171 @@ def test_fallback_dung_cot_sku_khi_selected_rong():
     assert bridge.resolve_items("", "VXV002-DEN-L")[0]["variation_id"] == "var-den-l"
 
 
+def test_jennie_bundle_uses_jcpost_rows_for_per_item_color_and_size():
+    bridge, _, _ = build_bridge([HEADER])
+    bridge._pancake_catalog = {
+        "JC-V-123": [{"variation_id": "jcv123-den-s", "variation_sku": "JC-V-123-DEN COC-S", "size": "S", "field_values": ["Đen cộc", "S"], "retail_price": 300000}],
+        "JC-A-158": [{"variation_id": "jca158-nau-s", "variation_sku": "JC-A-158-S-NAU", "size": "S", "field_values": ["Nâu", "S"], "retail_price": 230000}],
+        "JC-Q-158": [{"variation_id": "jcq158-nau-s", "variation_sku": "JC-Q-158-NAU-S", "size": "S", "field_values": ["Nâu", "S"], "retail_price": 194000}],
+    }
+    header = ["SKU Code", "Mã sản phẩm", "Màu", "Size", "Số lượng"]
+    row = ["JCV123, JCA158, JCQ158", "JCV123", "Đen cộc", "S", "1"]
+    details = [["", "JCA158", "Nâu", "S", "1"], ["", "JCQ158", "Nâu", "S", "1"]]
+
+    items = bridge.resolve_jennie_items(row, header, bundle_rows=details)
+
+    assert [item["variation_id"] for item in items] == ["jcv123-den-s", "jca158-nau-s", "jcq158-nau-s"]
+
+
+def test_jennie_bundle_falls_back_to_summary_when_detail_rows_are_late():
+    bridge, _, _ = build_bridge([HEADER])
+    bridge._pancake_catalog = {
+        "JC-A-250": [{
+            "variation_id": "jca250-kem-l",
+            "variation_sku": "JC-A-250-KEM-L",
+            "size": "L",
+            "field_values": ["Kem", "L"],
+            "retail_price": 250000,
+        }],
+        "JC-A-158": [{
+            "variation_id": "jca158-xanh-l",
+            "variation_sku": "JC-A-158-XANH-L",
+            "size": "L",
+            "field_values": ["Xanh", "L"],
+            "retail_price": 195500,
+        }],
+    }
+    header = ["SKU Code", "Mã sản phẩm", "Màu", "Size", "Số lượng", "Tóm tắt đơn"]
+    row = [
+        "JC-A-250, JC-A-158",
+        "JC-A-250",
+        "Kem",
+        "L",
+        "2",  # tổng số item, không phải quantity của mã đầu tiên
+        "JC-A-250 (Kem/L) x1 | JC-A-158 (Xanh/L) x1",
+    ]
+
+    items = bridge.resolve_jennie_items(row, header)
+
+    assert [item["variation_id"] for item in items] == ["jca250-kem-l", "jca158-xanh-l"]
+    assert [item["quantity"] for item in items] == [1, 1]
+
+
+def test_jennie_variation_requires_exact_color_and_size():
+    bridge, _, _ = build_bridge([HEADER])
+    candidates = [
+        {
+            "variation_id": "kem-m",
+            "size": "M",
+            "field_values": ["Áo Kem", "M"],
+        },
+        {
+            "variation_id": "den-m",
+            "size": "M",
+            "field_values": ["Áo Đen", "M"],
+        },
+    ]
+
+    assert bridge._choose_jennie_variation(candidates, color="Kem", size="M")["variation_id"] == "kem-m"
+    assert bridge._choose_jennie_variation(candidates, color="Trắng", size="M") is None
+    assert bridge._choose_jennie_variation(candidates, color="Kem", size="") is None
+
+
+def test_jennie_payload_uses_exact_display_id_when_catalog_has_no_custom_id():
+    bridge, _, _ = build_bridge([HEADER])
+    bridge._pancake_catalog = {
+        "JC-Q-221": [
+            {
+                "variation_id": "q221-kem-m",
+                "variation_sku": "",
+                "variation_display_id": "JC-Q-221KEMM",
+                "size": "M",
+                "field_values": ["Kem", "KEM", "M"],
+                "retail_price": 385000,
+            },
+            {
+                "variation_id": "q221-den-m",
+                "variation_sku": "",
+                "variation_display_id": "JC-Q-221-DEN-M",
+                "size": "M",
+                "field_values": ["Đen", "DEN", "M"],
+                "retail_price": 385000,
+            },
+        ]
+    }
+    header = ["SKU Code", "Mã sản phẩm", "Màu", "Size", "Số lượng"]
+    row = ["JC-Q-221", "JC-Q-221", "Kem", "M", "1"]
+
+    item = bridge.resolve_jennie_items(row, header)[0]
+
+    assert item["variation_id"] == "q221-kem-m"
+    assert item["variation_info"]["sku"] == "JC-Q-221KEMM"
+    assert item["variation_info"]["display_id"] == "JC-Q-221KEMM"
+    assert item["variation_info"]["color"] == "Kem"
+    assert item["variation_info"]["size"] == "M"
+
+
+def test_jennie_source_url_mismatch_is_blocked():
+    bridge, _, _ = build_bridge([HEADER])
+    bridge.config.sku_map_path = "pancake:live"
+    bridge._pancake_catalog = {
+        "JC-Q-221": [{
+            "variation_id": "q221-kem-m",
+            "variation_sku": "JC-Q-221-KEM-M",
+            "size": "M",
+            "field_values": ["Kem", "M"],
+            "retail_price": 385000,
+        }]
+    }
+    header = ["SKU Code", "Màu", "Size", "Tóm tắt đơn", "Data source"]
+    row = [
+        "JC-Q-221",
+        "Kem",
+        "M",
+        "JC-Q-221 (Kem/M) x1",
+        "https://th.jcdejc.com/#p/jc-a-250",
+    ]
+
+    with pytest.raises(ValidationError, match="không khớp SKU"):
+        bridge.build_order_payload(row, header)
+
+
+def test_build_payload_uses_nonempty_legacy_total_when_canonical_alias_is_blank():
+    bridge, _, _ = build_bridge([HEADER])
+    header = HEADER + ["Tổng đơn"]
+    row = make_row(**{"Order value": "", "Tổng đơn": "2,338"}) + ["2,338"]
+    payload = bridge.build_order_payload(row, header)
+
+    assert payload["total_price"] == 233800
+
+
+def test_geo_match_tach_ten_thai_va_ten_anh():
+    bridge, _, _ = build_bridge([HEADER])
+    rows = [{"id": "ranong", "name": "ระนอง/ Ranong", "name_en": "ระนอง"}]
+
+    chosen = bridge._choose_geo_row(rows, "", bridge._norm_geo_match("Ranong Province 85000"))
+
+    assert chosen["id"] == "ranong"
+
+
+def test_geo_match_uu_tien_dia_chi_khi_zip_lech():
+    bridge, _, _ = build_bridge([HEADER])
+    rows = [
+        {"id": "kap-choeng", "name": "กาบเชิง/ Kap Choeng", "postcode": [32210]},
+        {"id": "sangkha", "name": "สังขะ/ Sangkha", "postcode": [32150]},
+    ]
+
+    chosen = bridge._choose_geo_row(
+        rows,
+        "",
+        bridge._norm_geo_match("504/2 ต.สังขะ อ.สังขะ"),
+        postcode="32210",
+        administrative_markers=("เขต", "อำเภอ", "อ.", "khet", "amphoe", "district"),
+    )
+
+    assert chosen["id"] == "sangkha"
+
+
 # ───────────────────────────── build_payload ─────────────────────────────
 
 
@@ -211,6 +406,22 @@ def test_payload_chuan_hoa_sdt_va_tong_tien():
     assert payload["currency"] == "THB"
     assert payload["is_free_shipping"] is True
     assert payload["items"][0]["quantity"] == 2
+
+
+def test_jc_aliases_bo_trong_van_lay_ten_va_ma_web():
+    header = HEADER + ["Tên khách", "Tên người nhận", "ma_don", "Order ID"]
+    row = make_row(**{"ชื่อผู้รับ / Recipient": ""}) + [
+        "Khách JC",
+        "",
+        "JC260918-095600-OEV1N1",
+        "",
+    ]
+    bridge, _, _ = build_bridge([header])
+    payload = bridge.build_order_payload(row, header)
+
+    assert payload["custom_id"] == "JC260918-095600"
+    assert payload["shipping_address"]["full_name"] == "Khách JC"
+    assert payload["bill_full_name"] == "Khách JC"
 
 
 def test_payload_tu_chuan_hoa_dia_chi_thai_thanh_id_pancake():
@@ -229,6 +440,22 @@ def test_payload_tu_chuan_hoa_dia_chi_thai_thanh_id_pancake():
     assert address["district_id"] == "66_R589"
     assert address["commune_id"] == "66_R0000014"
     assert address["commnue_name"] == "บางโพงพาง/ Bang Phongphang"
+
+
+def test_payload_uu_tien_tu_khoa_hanh_chinh_khi_ten_phuong_trung_ten_quan():
+    bridge, _, _ = build_bridge(
+        [HEADER],
+        pancake=AmbiguousBangkokGeoFakePancake(),
+        sku_map=SKU_MAP,
+    )
+    row = make_row(**{
+        "ที่อยู่เต็ม / Address + ZIP": "23/36 หมู่บ้านไพรเวท เนอวานา เกษตร-นวมินทร์ ซอยประเสริฐมนูกิจ 29 แยก 6 แขวงจรเข้บัว เขตลาดพร้าว กรุงเทพมหานคร",
+        "จังหวัด / Province": "กรุงเทพมหานคร",
+        "รหัสไปรษณีย์ / ZIP": "10230",
+    })
+    payload = bridge.build_order_payload(row, HEADER)
+    assert payload["shipping_address"]["district_id"] == "66_R586"
+    assert payload["shipping_address"]["commune_id"] == "66_R0000094"
 
 
 def test_thieu_sdt_thi_bao_loi():
@@ -319,13 +546,14 @@ def test_dong_khong_map_duoc_sku_bi_danh_dau_bo_qua():
     assert ranges["Leads!V2"].startswith("BỎ QUA")
 
 
-def test_dong_da_danh_dau_bo_qua_khong_thu_lai():
+def test_dong_da_danh_dau_bo_qua_duoc_thu_lai_de_tu_link():
     values = [HEADER, make_row(**{"Sync status": "BỎ QUA: không map được SKU"})]
     bridge, _, client = build_bridge(values)
     report = bridge.run_once()
 
-    assert report.pending == 0
-    assert client.payloads == []
+    assert report.pending == 1
+    assert report.created == 1
+    assert len(client.payloads) == 1
 
 
 def test_dong_thieu_sdt_bi_bo_qua_im_lang():
@@ -481,7 +709,7 @@ def test_chuyen_timestamp_dropo_utc_sang_gio_hanoi():
     bridge._normalize_sheet_timestamps(rows, HEADER)
 
     ranges = {u["range"]: u["values"][0][0] for u in session.updates}
-    assert ranges["Leads!A2"] == "2026-08-17 13:21:07"
+    assert ranges["Leads!A2"] == "2026-08-17 13:21:07+07:00"
 
 
 # ───────────────────────────── config từ env ─────────────────────────────
@@ -600,9 +828,35 @@ PRICED_MAP = {
     },
 }
 
+SALE_PRICED_MAP = {
+    "VXV002-DEN-M": {
+        "variation_id": "var-sale",
+        "product_code": "JC-A-146",
+        "retail_price_minor": 160000,
+    },
+}
+
+EXPIRED_SALE_PRICED_MAP = {
+    "VXV002-DEN-M": {
+        "variation_id": "var-expired-sale",
+        "product_code": "JC-V-143",
+        "retail_price_minor": 340000,
+    },
+}
+
 
 def priced_payload(**overrides: Any) -> dict:
     bridge, _, _ = build_bridge([HEADER], sku_map=PRICED_MAP)
+    return bridge.build_order_payload(make_row(**overrides), HEADER)
+
+
+def sale_priced_payload(**overrides: Any) -> dict:
+    bridge, _, _ = build_bridge([HEADER], sku_map=SALE_PRICED_MAP)
+    return bridge.build_order_payload(make_row(**overrides), HEADER)
+
+
+def expired_sale_priced_payload(**overrides: Any) -> dict:
+    bridge, _, _ = build_bridge([HEADER], sku_map=EXPIRED_SALE_PRICED_MAP)
     return bridge.build_order_payload(make_row(**overrides), HEADER)
 
 
@@ -620,11 +874,10 @@ def test_bundle2_giam_dung_10_phan_tram():
     assert payload["total_price"] + payload["total_discount"] == 259800
 
 
-def test_khuyen_mai_khong_gan_vao_tung_dong_hang():
-    """Gắn cả total_discount lẫn discount_each_product thì Pancake có thể trừ
-    hai lần -> thu thiếu tiền. Chỉ được giảm ở MỘT cấp."""
+def test_khuyen_mai_bundle_khong_gan_vao_tung_dong_hang():
+    """Bundle vẫn ở cấp đơn; item không SALE không bị giảm theo sản phẩm."""
     payload = priced_payload(**{"Order value": "2338"})
-    assert "discount_each_product" not in payload["items"][0]
+    assert payload["items"][0]["discount_each_product"] == 0
     assert payload["items"][0]["variation_info"]["retail_price"] == 129900
 
 
@@ -668,6 +921,46 @@ def test_bundle_tron_mau_van_cong_dung_gia_goc():
     assert len(payload["items"]) == 2
     assert gia_niem_yet(payload) == 259800
     assert payload["total_discount"] == 26000
+
+
+def test_sale_ep_giam_15_phan_tram_theo_tung_san_pham():
+    # 1,600 THB → giảm 240 THB → khách trả 1,360 THB, kể cả khi
+    # landing cũ gửi tổng giá niêm yết chưa giảm.
+    payload = sale_priced_payload(**{"Selected SKUs": "VXV002-DEN-M", "Order value": "1600"})
+    assert payload["total_discount"] == 24000
+    assert payload["total_price"] == 136000
+    assert payload["discount"] == 24000
+    assert payload["items"][0]["discount_each_product"] == 0
+
+
+def test_sale_nhieu_so_luong_tinh_giam_cho_tung_don_vi():
+    payload = sale_priced_payload(
+        **{
+            "Selected SKUs": "Item 1: (VXV002-DEN-M) · Item 2: (VXV002-DEN-M)",
+            "Order value": "3200",
+        }
+    )
+    assert payload["total_discount"] == 48000
+    assert payload["total_price"] == 272000
+    assert payload["discount"] == 48000
+    assert payload["items"][0]["discount_each_product"] == 0
+
+
+def test_jc_order_id_bo_hau_to_ngau_nhien_truoc_khi_gui_pancake():
+    header = HEADER + ["ma_don"]
+    row = make_row(**{"Thời gian": "2026-09-18 13:33:43+07:00"}) + [
+        "JC260918-133343-OENA5C"
+    ]
+    bridge, _, _ = build_bridge([header])
+    payload = bridge.build_order_payload(row, header)
+    assert payload["custom_id"] == "JC260918-133343"
+
+
+def test_ma_143_da_het_sale_khong_con_duoc_giam_trong_bridge():
+    payload = expired_sale_priced_payload(**{"Selected SKUs": "VXV002-DEN-M", "Order value": "3400"})
+
+    assert payload["total_discount"] == 0
+    assert payload["total_price"] == 340000
 
 
 @pytest.mark.parametrize(

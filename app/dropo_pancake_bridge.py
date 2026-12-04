@@ -42,6 +42,17 @@ COL_SYNC_STATUS = "Sync status"
 SKIP_PREFIX = "BỎ QUA"
 HANOI_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
+# Giá SALE của storefront Jennie Choo: tính theo từng sản phẩm, giảm 15% và
+# cắt phần lẻ THB để khớp cách hiển thị trên checkout (2,298 → giảm 344 → 1,954).
+SALE_PERCENT = 15
+# Keep this list aligned with the storefront's active SALE_CODES. Expired
+# codes must stay out of the bridge too, otherwise Pancake receives a hidden
+# 15% discount even after the product has returned to full price.
+SALE_PRODUCT_CODES = frozenset({
+    "JC-A-146", "JC-A-158", "JC-Q-158",
+    "JC-V-145", "JC-V-123", "JC-V-236",
+})
+
 # Bắt mã dạng VXV002-DEN-M / VXV008-XANH MINT-XL, chấp nhận hậu tố lô "-B1".
 SKU_PATTERN = re.compile(
     r"VXV\d{3}-[^()·|,]+?-(?:XXL|XL|L|M)(?=-B\d+|[\s)·|,]|$)",
@@ -86,6 +97,8 @@ class BridgeConfig:
     poll_seconds: int = 300
     warehouse_id: str = ""
     order_status: int = 0
+    order_source_name: str = "Dropo"
+    order_source_id: str = ""
     # Pancake lưu giá ở đơn vị nhỏ (minor unit): 849 THB -> 84900.
     # Bảng map SKU đọc từ chính Pancake cho retail_price_minor = 84900 với
     # sản phẩm bán 849 THB, nên hệ số mặc định là 100. Tách ra thành biến môi
@@ -109,6 +122,8 @@ class BridgeConfig:
             poll_seconds=_env_int("DROPO_PANCAKE_POLL_SECONDS", prefix, 300),
             warehouse_id=_env("DROPO_PANCAKE_WAREHOUSE_ID", prefix),
             order_status=_env_int("DROPO_PANCAKE_ORDER_STATUS", prefix, 0),
+            order_source_name=_env("DROPO_PANCAKE_ORDER_SOURCE_NAME", prefix, "Dropo"),
+            order_source_id=_env("DROPO_PANCAKE_ORDER_SOURCE_ID", prefix),
             price_scale=_env_int("DROPO_PANCAKE_PRICE_SCALE", prefix, 100),
             # Dùng chung OAuth Google đã có sẵn của app; ưu tiên biến riêng nếu khai.
             oauth_client_id=(
@@ -243,7 +258,12 @@ class DropoPancakeBridge:
                 continue
             status_note = str(row[columns[COL_SYNC_STATUS]] or "").strip()
             if status_note.startswith(SKIP_PREFIX):
-                continue
+                # BỎ QUA chỉ là lỗi dữ liệu tạm thời, không phải trạng thái
+                # hoàn tất. Địa chỉ/SKU có thể được Dropo cập nhật sau đó;
+                # nếu chặn vĩnh viễn ở đây thì đơn sẽ không bao giờ tự link
+                # lại dù dữ liệu đã đúng. Lần chạy này sẽ thử lại và ghi đè
+                # lý do mới nếu dữ liệu vẫn chưa đủ.
+                self.logger.info("Dòng %s đang ở trạng thái BỎ QUA; thử lại dữ liệu đã cập nhật.", row_index)
             phone = self._clean_phone(
                 self._cell(
                     row,
@@ -258,6 +278,23 @@ class DropoPancakeBridge:
             )
             if not phone:
                 continue
+            if self._is_invalid_phone(phone):
+                message = "SĐT không hợp lệ sau khi chuẩn hóa; sửa lại SĐT rồi xóa Sync status để thử lại."
+                if status_note.startswith(SKIP_PREFIX) and "sđt không hợp lệ" in status_note.lower():
+                    continue
+                report.skipped += 1
+                report.rows.append(RowResult(row_index, "skipped", message=message))
+                try:
+                    self._write_updates(
+                        [self._cell_update(columns[COL_SYNC_STATUS], row_index, f"{SKIP_PREFIX}: {message}")]
+                    )
+                except Exception as write_exc:  # noqa: BLE001
+                    self.logger.error(
+                        "Không ghi được trạng thái SĐT không hợp lệ của dòng %s vào Sheet: %s",
+                        row_index,
+                        write_exc,
+                    )
+                continue
 
             if processed >= self.config.batch_limit:
                 self.logger.info(
@@ -268,7 +305,11 @@ class DropoPancakeBridge:
             processed += 1
 
             try:
-                payload = self.build_order_payload(row, header)
+                payload = self.build_order_payload(
+                    row,
+                    header,
+                    bundle_rows=self._bundle_detail_rows(data_rows, offset, header, row),
+                )
             except ValidationError as exc:
                 report.skipped += 1
                 report.rows.append(RowResult(row_index, "skipped", message=str(exc)))
@@ -285,13 +326,46 @@ class DropoPancakeBridge:
                 continue
 
             try:
+                self._attach_order_source(payload)
+            except ValidationError as exc:
+                # Không tạo đơn không có nguồn Dropo: nếu nguồn bị xóa/đổi
+                # tên trên Pancake, dừng riêng dòng này để không rơi về
+                # Facebook hoặc nguồn mặc định.
+                report.failed += 1
+                report.rows.append(RowResult(row_index, "failed", message=str(exc)))
+                try:
+                    self._write_updates(
+                        [
+                            self._cell_update(
+                                columns[COL_SYNC_STATUS], row_index, f"LỖI: {str(exc)[:200]}"
+                            )
+                        ]
+                    )
+                except Exception as write_exc:  # noqa: BLE001
+                    self.logger.error(
+                        "Không ghi được lỗi nguồn đơn của dòng %s vào Sheet: %s",
+                        row_index,
+                        write_exc,
+                    )
+                continue
+
+            try:
                 created = self.pancake.create_order(payload)
             except (PancakeApiError, ValidationError) as exc:
                 report.failed += 1
                 report.rows.append(RowResult(row_index, "failed", message=str(exc)))
-                self._write_updates(
-                    [self._cell_update(columns[COL_SYNC_STATUS], row_index, f"LỖI: {str(exc)[:200]}")]
-                )
+                try:
+                    self._write_updates(
+                        [self._cell_update(columns[COL_SYNC_STATUS], row_index, f"LỖI: {str(exc)[:200]}")]
+                    )
+                except Exception as write_exc:  # noqa: BLE001
+                    # Lỗi dữ liệu của một dòng không được biến thành lỗi hạ tầng
+                    # của cả phiên; phiên 10 phút sau sẽ quét lại dòng này.
+                    self.logger.error(
+                        "Không ghi được lỗi của dòng %s vào Sheet: %s",
+                        row_index,
+                        write_exc,
+                    )
                 continue
 
             order_id = self._extract_order_id(created)
@@ -345,7 +419,13 @@ class DropoPancakeBridge:
     def _uses_pancake_catalog(self) -> bool:
         return self.config.sku_map_path.strip().lower().startswith("pancake:")
 
-    def resolve_jennie_items(self, row: list[Any], header: list[str]) -> list[dict[str, Any]]:
+    def resolve_jennie_items(
+        self,
+        row: list[Any],
+        header: list[str],
+        *,
+        bundle_rows: list[list[Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         """Map mã sản phẩm + màu + size Jennie sang biến thể Pancake."""
         if not self._pancake_catalog:
             _ = self.sku_map
@@ -359,18 +439,58 @@ class DropoPancakeBridge:
         if not codes:
             raise ValidationError("thiếu SKU sản phẩm Jennie trong lead")
 
+        # Landing dùng một cột Màu/Size chung khi khách chọn cùng một lựa
+        # chọn cho cả bundle. Nếu chỉ đọc các cột theo từng sản phẩm (mau1,
+        # size1...), đơn nhiều sản phẩm sẽ rơi xuống biến thể đầu tiên trong
+        # catalog và làm sai size/màu khách đặt.
+        shared_color = str(get("Màu", "mau", "color") or "").strip()
+        shared_size = str(get("Size", "size") or "").strip()
+        summary_options = self._parse_jennie_summary(
+            get("Tóm tắt đơn", "Tóm tắt", "tom_tat", "summary", "san_pham")
+        )
+        detail_rows = [row] + list(bundle_rows or [])
         items: list[dict[str, Any]] = []
         for index, raw_code in enumerate(codes, start=1):
             code = self._normalize_jennie_code(raw_code)
+            detail_row = detail_rows[index - 1] if index <= len(detail_rows) else []
+            detail_get = lambda *names: self._cell(detail_row, header, *names)  # noqa: E731
+            detail_code = self._normalize_jennie_code(
+                detail_get("Mã SP", "Mã sản phẩm", "ma_sp", "SKU", "sku")
+            )
+            if detail_code != code:
+                detail_row = next(
+                    (
+                        candidate
+                        for candidate in detail_rows[index:]
+                        if self._normalize_jennie_code(
+                            self._cell(candidate, header, "Mã SP", "Mã sản phẩm", "ma_sp", "SKU", "sku")
+                        )
+                        == code
+                    ),
+                    detail_row,
+                )
+                detail_get = lambda *names: self._cell(detail_row, header, *names)  # noqa: E731
+            summary_option = summary_options.get(code, {})
             color = str(
                 get(f"mau{index}", f"color{index}", f"Màu {index}")
-                or (get("Màu", "mau", "color") if len(codes) == 1 else "")
+                or detail_get("Màu", "mau", "color")
+                or summary_option.get("color")
+                or shared_color
             ).strip()
             size = str(
                 get(f"size{index}", f"Size {index}")
-                or (get("Size", "size") if len(codes) == 1 else "")
+                or detail_get("Size", "size")
+                or summary_option.get("size")
+                or shared_size
             ).strip()
             quantity_raw = get(f"sl{index}", f"qty{index}", f"Quantity {index}")
+            if not quantity_raw:
+                quantity_raw = detail_get("Số lượng", "sl", "quantity", "qty")
+            # The main row's quantity is the bundle total in the independent
+            # JC sheet, not the quantity of its first SKU. Prefer the
+            # per-item quantity encoded in the summary whenever available.
+            if summary_option.get("quantity") is not None:
+                quantity_raw = summary_option["quantity"]
             if not quantity_raw and len(codes) == 1:
                 quantity_raw = get("Số lượng", "sl", "quantity", "qty")
             quantity = self._to_int(quantity_raw) or 1
@@ -386,20 +506,66 @@ class DropoPancakeBridge:
             item: dict[str, Any] = {
                 "variation_id": chosen["variation_id"],
                 "quantity": quantity,
-                "variation_info": {"sku": chosen.get("variation_sku") or code},
+                "variation_info": {
+                    # Pancake catalog của Jennie có các biến thể không có
+                    # ``custom_id``. Không được rơi về mã sản phẩm chung ở
+                    # đây vì API có thể tự chọn biến thể đầu tiên (thường là
+                    # màu Đen). Dùng display_id chính xác gồm mã + màu + size.
+                    "sku": (
+                        chosen.get("variation_sku")
+                        or chosen.get("variation_display_id")
+                        or code
+                    ),
+                    "display_id": (
+                        chosen.get("variation_display_id")
+                        or chosen.get("variation_sku")
+                        or code
+                    ),
+                    "product_code": code,
+                    "color": color,
+                    "size": size,
+                },
             }
             if retail > 0:
                 item["variation_info"]["retail_price"] = retail
             items.append(item)
         return items
 
+    @classmethod
+    def _parse_jennie_summary(cls, value: Any) -> dict[str, dict[str, Any]]:
+        """Read per-item color/size/quantity from the JC checkout summary.
+
+        Independent JC orders may reach the bridge before their hidden
+        ``jcpost`` detail rows are appended. The visible summary is written
+        atomically with the main row and is therefore a safe fallback for
+        mixed-color bundles.
+        """
+        text = str(value or "").strip()
+        if not text:
+            return {}
+        result: dict[str, dict[str, Any]] = {}
+        pattern = re.compile(
+            r"(?P<code>JC(?:-[A-Z]+-\d+|[A-Z]+-?\d+))\s*"
+            r"\((?P<color>[^()/|]+)\s*/\s*(?P<size>[^()|]+)\)"
+            r"\s*x\s*(?P<quantity>\d+)",
+            re.IGNORECASE,
+        )
+        for match in pattern.finditer(text):
+            code = cls._normalize_jennie_code(match.group("code"))
+            if not code:
+                continue
+            result[code] = {
+                "color": match.group("color").strip(),
+                "size": match.group("size").strip(),
+                "quantity": int(match.group("quantity")),
+            }
+        return result
+
     def resolve_items(self, selected_skus: str, fallback_sku: str = "") -> list[dict[str, Any]]:
         """Tách chuỗi Selected SKUs thành danh sách item Pancake, gộp số lượng.
 
-        Mỗi item mang retail_price = giá niêm yết gốc trong Pancake. Phần khuyến
-        mãi Bundle KHÔNG gắn vào từng dòng hàng mà dồn vào total_discount ở cấp
-        đơn (xem _order_discount_minor) — gắn cả hai chỗ thì Pancake có thể trừ
-        hai lần và thu thiếu tiền.
+        Mỗi item mang retail_price = giá niêm yết gốc trong Pancake. Khuyến mãi
+        SALE và Bundle được tổng hợp ở cấp đơn để Pancake tính đúng tiền COD.
         """
         found = SKU_PATTERN.findall(str(selected_skus or ""))
         if not found and fallback_sku:
@@ -424,13 +590,55 @@ class DropoPancakeBridge:
                 "quantity": qty,
                 "variation_info": {"sku": sku},
             }
+            product_code = self._normalize_jennie_code(entry.get("product_code"))
+            if product_code in SALE_PRODUCT_CODES:
+                item["variation_info"]["product_code"] = product_code
             if retail > 0:
                 item["variation_info"]["retail_price"] = retail
             items.append(item)
         return items
 
+    @classmethod
+    def _item_product_code(cls, item: dict[str, Any]) -> str:
+        info = item.get("variation_info") or {}
+        direct = cls._normalize_jennie_code(info.get("product_code"))
+        if re.fullmatch(r"JC-[A-Z]+-\d+", direct):
+            return direct
+        raw_sku = str(info.get("sku") or "").upper().strip()
+        match = re.match(r"(JC-[A-Z]+-\d+)(?:-|$)", raw_sku)
+        return match.group(1) if match else ""
+
+    @classmethod
+    def _sale_discount_minor(cls, items: list[dict[str, Any]]) -> int:
+        """Tính giảm SALE theo từng dòng hàng, đơn vị Pancake là minor."""
+        total = 0
+        for item in items:
+            info = item.get("variation_info") or {}
+            retail_minor = cls._to_int(info.get("retail_price"))
+            quantity = cls._to_int(item.get("quantity"))
+            if retail_minor <= 0 or quantity <= 0:
+                continue
+            if cls._item_product_code(item) not in SALE_PRODUCT_CODES:
+                continue
+            # Retail price của Pancake là THB × 100. Cắt phần lẻ ở THB trước
+            # khi nhân 15%, đúng với storefront đã hiển thị số nguyên.
+            retail_thb = retail_minor // 100
+            discount_thb = retail_thb * SALE_PERCENT // 100
+            total += discount_thb * 100 * quantity
+        return total
+
+    @classmethod
+    def _apply_sale_discounts(cls, items: list[dict[str, Any]]) -> None:
+        """Xóa discount cũ trên item; SALE được gửi ở cấp đơn."""
+        for item in items:
+            # Pancake API từng nhân đôi tiền giảm khi vừa gửi item discount
+            # vừa gửi discount cấp đơn. Giữ item ở mức 0 và gửi một nguồn
+            # giảm duy nhất qua total_discount + discount.
+            item["discount_each_product"] = 0
+            item["is_discount_percent"] = False
+
     def _order_discount_minor(self, items: list[dict[str, Any]], total_minor: int) -> int:
-        """Khuyến mãi Bundle tính ở cấp đơn: tổng giá niêm yết trừ đi số khách trả.
+        """Tính giảm SALE và các khuyến mãi cấp đơn từ giá khách phải trả.
 
         Không đọc chữ "Bundle 2 ลด 10%" để suy ra 10% — lấy thẳng hiệu số giữa
         giá gốc và cột Order value mà landing đã tính sẵn. Cách này ăn theo đúng
@@ -443,11 +651,11 @@ class DropoPancakeBridge:
         )
         if subtotal <= 0 or total_minor <= 0:
             return 0
-        discount = subtotal - total_minor
-        if discount <= 0:
-            # Khách trả bằng hoặc cao hơn giá niêm yết -> không giảm gì.
-            # Tuyệt đối không trả số âm, Pancake sẽ hiểu thành cộng thêm tiền.
-            return 0
+        inferred = subtotal - total_minor
+        sale_discount = self._sale_discount_minor(items)
+        if inferred <= 0:
+            return sale_discount
+        discount = max(sale_discount, inferred)
         if discount >= subtotal:
             # Giảm bằng cả đơn = biếu không. Gần như chắc chắn dữ liệu sai.
             self.logger.error(
@@ -456,12 +664,31 @@ class DropoPancakeBridge:
             return 0
         return discount
 
-    def build_order_payload(self, row: list[Any], header: list[str]) -> dict[str, Any]:
+    def build_order_payload(
+        self,
+        row: list[Any],
+        header: list[str],
+        *,
+        bundle_rows: list[list[Any]] | None = None,
+    ) -> dict[str, Any]:
         get = lambda *names: self._cell(row, header, *names)  # noqa: E731
 
         scale = self.config.price_scale if self.config.price_scale > 0 else 1
         if self._uses_pancake_catalog:
-            items = self.resolve_jennie_items(row, header)
+            items = self.resolve_jennie_items(row, header, bundle_rows=bundle_rows)
+            self._validate_jennie_source_code(
+                self._first_nonempty_cell(
+                    row,
+                    header,
+                    "Data source",
+                    "Nguồn dữ liệu",
+                    "Nguồn",
+                    "source",
+                    "landing_url",
+                    "nguon_du_lieu",
+                ),
+                items,
+            )
         else:
             items = self.resolve_items(
                 get("Selected SKUs", "selected_skus"), get("SKU Code", "sku_code")
@@ -471,11 +698,22 @@ class DropoPancakeBridge:
                 f"không map được SKU nào từ {get('Selected SKUs', 'selected_skus')!r}"
             )
 
+        self._apply_sale_discounts(items)
+
+        # The JC order-book contains both the legacy display column `Tổng đơn`
+        # and a later canonical `Order value` column. The latter may exist but
+        # be blank, so choose the first non-empty alias instead of stopping at
+        # the blank canonical cell and sending a zero-value Pancake order.
         total_minor = self._to_minor(
-            get("Order value", "Giá trị đơn", "Tổng đơn", "tong_don", "value"), scale
+            self._first_nonempty_cell(
+                row, header, "Order value", "Giá trị đơn", "Tổng đơn", "tong_don", "value"
+            ),
+            scale,
         )
         name = str(
-            get(
+            self._first_nonempty_cell(
+                row,
+                header,
                 "ชื่อผู้รับ / Recipient",
                 "Tên người nhận",
                 "Tên khách",
@@ -497,15 +735,14 @@ class DropoPancakeBridge:
                 get("Combo", "combo"),
                 get("Item choices in combo", "SP trong combo", "item_choices"),
                 get("Note", "Ghi chú", "ghi_chu", "c_ghichu"),
-                f"Nguồn: {get('Data source', 'Nguồn dữ liệu', 'nguon_du_lieu') or 'Dropo landing'}",
+                f"Nguồn: {get('Data source', 'Nguồn dữ liệu', 'Nguồn', 'source', 'landing_url', 'nguon_du_lieu') or 'https://th.jcdejc.com/'}",
             )
             if part
         )
 
         address = str(get("ที่อยู่เต็ม / Address + ZIP", "Địa chỉ", "Địa chỉ giao hàng", "dia_chi_zip", "c_diachi")).strip()
+        raw_address = address
         province = str(get("จังหวัด / Province", "Tỉnh/Thành", "Tỉnh thành", "tinh", "c_tinh")).strip()
-        if province and province not in address:
-            address = ", ".join(part for part in (address, province) if part)
         post_code = str(get("รหัสไปรษณีย์ / ZIP", "ZIP", "Mã ZIP", "zip", "c_zip")).strip()
         shipping_address = self._enrich_thai_shipping_address(
             {
@@ -515,11 +752,20 @@ class DropoPancakeBridge:
                 "post_code": post_code,
                 "country_code": "66",
             },
-            raw_address=address,
+            raw_address=raw_address,
             province=province,
             post_code=post_code,
         )
-        source_order_id = str(get("Order ID", "ma_don", "order_id")).strip()
+        # The JC order-book has both the source `ma_don` and a separate
+        # `Order ID` column populated later with the Pancake numeric ID. Pick
+        # the first valid source code instead of treating a blank/legacy alias
+        # as authoritative and falling back to DROPO-<timestamp>-<phone>.
+        source_order_id = ""
+        for source_name in ("ma_don", "Order ID", "order_id"):
+            candidate = str(self._cell(row, header, source_name) or "").strip()
+            if re.fullmatch(r"(?:JC|DROPO)[A-Z0-9_-]{4,}", candidate, re.IGNORECASE):
+                source_order_id = self._public_order_id(candidate)
+                break
         # Một số tab Dropo cũ giữ header `ma_don` nhưng dữ liệu thực tế ở ô đó
         # lại là tóm tắt sản phẩm. Chỉ dùng mã đơn có hình dạng JC/DROPO làm
         # custom_id; nếu không thì quay về timestamp + 4 số điện thoại.
@@ -530,6 +776,18 @@ class DropoPancakeBridge:
             if source_order_id
             else self._build_custom_id(get("Thời gian", "created_at", "time"), phone)
         )
+
+        total_discount = self._order_discount_minor(items, total_minor)
+        subtotal = sum(
+            self._to_int(i.get("variation_info", {}).get("retail_price"))
+            * self._to_int(i.get("quantity"))
+            for i in items
+        )
+        # Nếu landing cũ chưa biết SALE hoặc khách sửa tổng tiền, vẫn ép giá
+        # phải thu về đúng mức giảm tối thiểu của các mã SALE.
+        effective_total = total_minor
+        if subtotal > 0 and total_discount > 0:
+            effective_total = subtotal - total_discount
 
         payload: dict[str, Any] = {
             # Khoá định danh suy ra từ chính dữ liệu lead (thời gian + đuôi SĐT),
@@ -546,13 +804,52 @@ class DropoPancakeBridge:
             "shipping_fee": 0,
             # Pancake dùng đơn vị nhỏ (849 THB -> 84900). Gửi số thô 849 thì đơn
             # sẽ mang giá trị 8,49 THB.
-            "total_price": total_minor,
-            "total_discount": self._order_discount_minor(items, total_minor),
+            "total_price": effective_total,
+            "total_discount": total_discount,
+            "discount": total_discount,
             "currency": str(get("Currency", "Tiền tệ", "currency_code") or "THB").strip(),
         }
         if self.config.warehouse_id:
             payload["warehouse_id"] = self.config.warehouse_id
+        # Tên hiển thị giúp dry-run dễ kiểm tra. Khi chạy live, _attach_order_source
+        # sẽ thay bằng ID nguồn đơn thật trong trường order_sources.
+        payload["ads_source"] = str(self.config.order_source_name or "Dropo").strip() or "Dropo"
         return payload
+
+    @staticmethod
+    def _public_order_id(value: Any) -> str:
+        """Bỏ hậu tố ngẫu nhiên khỏi mã JC hiển thị trong Pancake."""
+        candidate = str(value or "").strip()
+        if re.fullmatch(r"JC\d{6}-\d{6}-[A-Z0-9]{6}", candidate, re.IGNORECASE):
+            return candidate[:-7]
+        return candidate
+
+    def _attach_order_source(self, payload: dict[str, Any]) -> None:
+        """Gắn ID nguồn đơn Pancake ``Dropo`` vào payload tạo đơn."""
+        name = str(self.config.order_source_name or "Dropo").strip() or "Dropo"
+        source_id = str(self.config.order_source_id or "").strip()
+        list_sources = getattr(self.pancake, "list_order_sources", None)
+        if not source_id and callable(list_sources):
+            sources = list_sources()
+            wanted = name.casefold()
+            matches = [
+                item
+                for item in sources
+                if isinstance(item, dict)
+                and not item.get("is_removed")
+                and str(item.get("name") or "").strip().casefold() == wanted
+            ]
+            if matches:
+                source_id = str(matches[0].get("id") or "").strip()
+        if callable(list_sources) and not source_id:
+            raise ValidationError(
+                f"Pancake chưa có nguồn đơn {name!r}; chưa tạo đơn để tránh rơi về nguồn mặc định."
+            )
+        if source_id:
+            payload["order_sources"] = (
+                int(source_id) if re.fullmatch(r"-?\d+", source_id) else source_id
+            )
+            payload["ads_source"] = name
 
     def _enrich_thai_shipping_address(
         self,
@@ -581,7 +878,18 @@ class DropoPancakeBridge:
         postcode = re.sub(r"\D", "", str(post_code or ""))
         address_key = self._norm_geo_match(raw_address)
         province_rows = self._geo_rows("provinces", "", "")
-        province_row = self._choose_geo_row(province_rows, province, address_key)
+        province_from_address = self._choose_geo_row(
+            province_rows,
+            "",
+            address_key,
+            postcode=postcode,
+        )
+        province_row = province_from_address or self._choose_geo_row(
+            province_rows,
+            province,
+            address_key,
+            postcode=postcode,
+        )
         if not province_row:
             raise ValidationError(
                 "không chuẩn hóa được tỉnh/thành địa chỉ Thái theo Pancake; "
@@ -599,7 +907,13 @@ class DropoPancakeBridge:
         )
 
         district_rows = self._geo_rows("districts", province_id, "")
-        district_row = self._choose_geo_row(district_rows, "", address_key, postcode=postcode)
+        district_row = self._choose_geo_row(
+            district_rows,
+            "",
+            address_key,
+            postcode=postcode,
+            administrative_markers=("เขต", "อำเภอ", "อ.", "khet", "amphoe", "district"),
+        )
         if not district_row:
             raise ValidationError(
                 "không chuẩn hóa được quận/huyện địa chỉ Thái từ địa chỉ tự do; "
@@ -616,7 +930,13 @@ class DropoPancakeBridge:
         )
 
         commune_rows = self._geo_rows("communes", province_id, district_id)
-        commune_row = self._choose_geo_row(commune_rows, "", address_key, postcode=postcode)
+        commune_row = self._choose_geo_row(
+            commune_rows,
+            "",
+            address_key,
+            postcode=postcode,
+            administrative_markers=("แขวง", "ตำบล", "ต.", "khwaeng", "tambon", "subdistrict"),
+        )
         if not commune_row:
             raise ValidationError(
                 "không chuẩn hóa được phường/xã địa chỉ Thái từ địa chỉ tự do; "
@@ -665,12 +985,15 @@ class DropoPancakeBridge:
         address_key: str,
         *,
         postcode: str = "",
+        administrative_markers: tuple[str, ...] = (),
     ) -> dict[str, Any] | None:
         if not rows:
             return None
 
         def names(row: dict[str, Any]) -> list[str]:
-            raw = [row.get("name"), row.get("name_en")]
+            raw: list[Any] = []
+            for value in (row.get("name"), row.get("name_en")):
+                raw.extend(str(value).split("/") if value is not None else [])
             result: list[str] = []
             for value in raw:
                 value_key = cls._norm_geo_match(value)
@@ -694,16 +1017,104 @@ class DropoPancakeBridge:
         ]
         address_hits = [
             row
-            for row in (postcode_rows or rows)
+            for row in rows
             if any(value and value in address_key for value in names(row) if len(value) >= 3)
         ]
-        if len(address_hits) == 1:
-            return address_hits[0]
+        def marked_hits(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if not administrative_markers:
+                return []
+            marker_keys = sorted(
+                {cls._norm_geo_match(marker) for marker in administrative_markers if marker},
+                key=len,
+                reverse=True,
+            )
+            # Ưu tiên marker đầy đủ (แขวง/เขต/อำเภอ) trước marker viết tắt
+            # (ต./อ.). Nếu xét marker ngắn trước, ký tự ต trong เขต có thể
+            # bị hiểu nhầm là tiền tố của tên quận.
+            for marker_key in marker_keys:
+                hits = [
+                    row
+                    for row in candidates
+                    if any(
+                        marker_key + value in address_key
+                        for value in names(row)
+                        if len(value) >= 3
+                    )
+                ]
+                if hits:
+                    return hits
+            return []
+
+        # Giữ ưu tiên postcode khi postcode và tên cùng chỉ đúng một dòng;
+        # nếu postcode bị nhập lệch, vẫn phải cho tên hành chính trong địa chỉ
+        # thắng (ví dụ อ.สังขะ nhưng ZIP lại trỏ sang กาบเชิง).
+        postcode_address_hits = [row for row in postcode_rows if row in address_hits]
+        for candidates in (postcode_address_hits, address_hits):
+            if len(candidates) > 1:
+                marked = marked_hits(candidates)
+                if len(marked) == 1:
+                    return marked[0]
+            if len(candidates) == 1:
+                return candidates[0]
         if len(postcode_rows) == 1:
             return postcode_rows[0]
         return None
 
     # ──────────────────────────── sheet ─────────────────────────────
+
+    def _bundle_detail_rows(
+        self,
+        data_rows: list[list[Any]],
+        main_offset: int,
+        header: list[str],
+        main_row: list[Any],
+    ) -> list[list[Any]]:
+        """Collect the hidden ``jcpost=1..N`` rows belonging to one bundle.
+
+        The web form submits the customer/address and combined SKU list only
+        on the first row. Each following iframe submit carries the individual
+        product code, color, and size but no phone number. Keep those detail
+        rows attached to the main row so mixed-color bundles map correctly.
+        """
+        codes = self._split_order_values(
+            self._cell(main_row, header, "SKU Code", "sku_code", "sku_codes")
+        )
+        if len(codes) <= 1:
+            return []
+
+        details: list[list[Any]] = []
+        for candidate in data_rows[main_offset + 1 :]:
+            candidate_row = self._pad(candidate, len(header))
+            candidate_phone = self._clean_phone(
+                self._cell(
+                    candidate_row,
+                    header,
+                    "เบอร์โทรศัพท์ / Phone",
+                    "Số điện thoại",
+                    "SĐT",
+                    "Điện thoại",
+                    "sdt",
+                    "c_sdt",
+                )
+            )
+            if candidate_phone or self._cell(candidate_row, header, "Order ID", "ma_don", "order_id"):
+                break
+            source = str(self._cell(candidate_row, header, "Nguồn", "source") or "").strip()
+            raw_code = self._cell(
+                candidate_row,
+                header,
+                "Mã SP",
+                "Mã sản phẩm",
+                "ma_sp",
+                "SKU",
+                "sku",
+            )
+            if not raw_code or not re.search(r"[?&]jcpost=\d+", source, re.IGNORECASE):
+                break
+            details.append(candidate_row)
+            if len(details) >= len(codes) - 1:
+                break
+        return details
 
     def _fetch_sheet_values(self) -> list[list[Any]]:
         """Đọc TOÀN BỘ dòng có dữ liệu của tab.
@@ -734,8 +1145,9 @@ class DropoPancakeBridge:
 
         Dropo hiện ghi chuỗi ISO có hậu tố ``+00:00`` vào Sheet. Vì đó là
         text, timezone của Google Sheet (Asia/Saigon) không tự chuyển giờ.
-        Chỉ chuẩn hóa các ô có timezone/ISO rõ ràng; các timestamp đã là text
-        địa phương hoặc giá trị không hợp lệ được giữ nguyên.
+        Đầu ra luôn là text có offset tường minh ``+07:00`` để không còn
+        phụ thuộc timezone hiển thị của từng trình đọc Sheet. Các timestamp
+        đã là giờ địa phương hoặc giá trị không hợp lệ được giữ nguyên.
         """
         time_index = next(
             (header.index(name) for name in ("Thời gian", "created_at", "time") if name in header),
@@ -758,7 +1170,10 @@ class DropoPancakeBridge:
                 continue
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
-            normalized = parsed.astimezone(HANOI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            local_time = parsed.astimezone(HANOI_TZ)
+            offset = local_time.strftime("%z")
+            offset = offset[:3] + ":" + offset[3:] if len(offset) == 5 else "+07:00"
+            normalized = f"{local_time.strftime('%Y-%m-%d %H:%M:%S')}{offset}"
             if raw == normalized:
                 continue
             updates.append(self._cell_update(time_index, row_index, normalized))
@@ -909,6 +1324,7 @@ class DropoPancakeBridge:
                 entry = {
                     "variation_id": variation_id,
                     "variation_sku": str(variation.get("custom_id", "")).strip(),
+                    "variation_display_id": str(variation.get("display_id", "")).strip(),
                     "retail_price": variation.get("retail_price")
                     or variation.get("retail_price_currency_original")
                     or variation.get("retail_price_after_discount")
@@ -917,7 +1333,11 @@ class DropoPancakeBridge:
                     "field_values": field_values,
                 }
                 catalog.setdefault(code, []).append(entry)
-                result[entry["variation_sku"] or variation_id] = entry
+                result[
+                    entry["variation_sku"]
+                    or entry["variation_display_id"]
+                    or variation_id
+                ] = entry
         self._pancake_catalog = catalog
         self.logger.info(
             "Đã đọc %s sản phẩm và %s biến thể từ catalog Pancake.",
@@ -946,6 +1366,58 @@ class DropoPancakeBridge:
         text = "".join(ch for ch in text if not unicodedata.combining(ch))
         return re.sub(r"[^A-Z0-9]", "", text.upper())
 
+    @classmethod
+    def _color_match_keys(cls, value: Any) -> set[str]:
+        """Return exact color keys, including only controlled catalog aliases.
+
+        Pancake sometimes stores values such as ``Áo Kem`` or
+        ``Be: Áo ren màu be`` while the storefront sends ``Kem`` or ``Be``.
+        This deliberately creates aliases from prefixes/labels only; arbitrary
+        substring matching is unsafe because it can select another color.
+        """
+        keys: set[str] = set()
+        for part in re.split(r"[:|/]", str(value or "")):
+            key = cls._norm_match(part)
+            if not key:
+                continue
+            keys.add(key)
+            for prefix in ("AO", "MAU"):
+                if key.startswith(prefix) and len(key) > len(prefix):
+                    keys.add(key[len(prefix) :])
+            if "MAU" in key:
+                suffix = key.rsplit("MAU", 1)[-1]
+                if suffix:
+                    keys.add(suffix)
+        return keys
+
+    @classmethod
+    def _source_product_code(cls, value: Any) -> str:
+        match = re.search(r"#p/([^/?#&]+)", str(value or ""), re.IGNORECASE)
+        return cls._normalize_jennie_code(match.group(1)) if match else ""
+
+    @classmethod
+    def _validate_jennie_source_code(
+        cls, source: Any, items: list[dict[str, Any]]
+    ) -> None:
+        """Reject a lead whose landing product differs from its submitted SKU."""
+        source_code = cls._source_product_code(source)
+        if not source_code:
+            return
+        item_codes = {
+            cls._normalize_jennie_code(
+                (item.get("variation_info") or {}).get("product_code")
+                or (item.get("variation_info") or {}).get("sku")
+                or ""
+            )
+            for item in items
+        }
+        if source_code not in item_codes:
+            raise ValidationError(
+                f"URL sản phẩm {source_code} không khớp SKU gửi lên "
+                f"{', '.join(sorted(code for code in item_codes if code)) or '?'}; "
+                "đã chặn không tạo đơn"
+            )
+
     @staticmethod
     def _norm_geo_match(value: Any) -> str:
         """Chuẩn hóa tên địa danh nhưng giữ chữ Thái để còn match được."""
@@ -961,26 +1433,24 @@ class DropoPancakeBridge:
         size: str,
     ) -> dict[str, Any] | None:
         size_key = cls._norm_match(size)
-        color_key = cls._norm_match(color)
-        sized = [c for c in candidates if not size_key or cls._norm_match(c.get("size")) == size_key]
+        color_keys = cls._color_match_keys(color)
+        if not size_key or not color_keys:
+            return None
+        sized = [c for c in candidates if cls._norm_match(c.get("size")) == size_key]
         if not sized:
             return None
-        if not color_key:
-            return sized[0]
         scored: list[tuple[int, dict[str, Any]]] = []
         for candidate in sized:
-            haystack = cls._norm_match(" ".join(candidate.get("field_values", [])))
-            if not haystack:
+            candidate_keys = set()
+            for value in candidate.get("field_values", []):
+                if cls._norm_match(value) != size_key:
+                    candidate_keys.update(cls._color_match_keys(value))
+            if not candidate_keys:
                 continue
-            if color_key == haystack:
-                score = 3
-            elif color_key in haystack:
-                score = 2
-            elif haystack in color_key:
-                score = 1
-            else:
+            overlap = color_keys & candidate_keys
+            if not overlap:
                 continue
-            scored.append((score, candidate))
+            scored.append((len(overlap), candidate))
         if not scored:
             return None
         scored.sort(key=lambda pair: pair[0], reverse=True)
@@ -1002,6 +1472,14 @@ class DropoPancakeBridge:
                     return row[index]
         return ""
 
+    @classmethod
+    def _first_nonempty_cell(cls, row: list[Any], header: list[str], *names: str) -> Any:
+        for name in names:
+            value = cls._cell(row, header, name)
+            if str(value or "").strip():
+                return value
+        return ""
+
     @staticmethod
     def _build_custom_id(timestamp: Any, phone: str) -> str:
         """Khoá định danh ổn định: DROPO-<chữ số của thời gian>-<4 số cuối SĐT>."""
@@ -1014,6 +1492,13 @@ class DropoPancakeBridge:
     @staticmethod
     def _clean_phone(value: Any) -> str:
         return re.sub(r"[^\d+]", "", str(value or "")).strip()
+
+    @staticmethod
+    def _is_invalid_phone(phone: str) -> bool:
+        digits = re.sub(r"[^\d]", "", str(phone or ""))
+        # Thai local/country-format numbers are normally 9–15 digits. Do not
+        # call Pancake with an 8-digit typo; it only creates a red retry loop.
+        return not 9 <= len(digits) <= 15
 
     @staticmethod
     def _to_int(value: Any) -> int:
