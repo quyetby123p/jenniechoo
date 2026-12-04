@@ -369,3 +369,68 @@ def test_parser_reads_meta_report_with_card_in_header(monkeypatch) -> None:  # n
 def test_decimal_text_preserves_integer_zeroes() -> None:
     assert decimal_text(Decimal("4000000")) == "4000000"
     assert decimal_text(Decimal("123.4500")) == "123.45"
+
+
+def test_parser_accepts_the_6278_card_report(monkeypatch) -> None:  # noqa: ANN001
+    class FakePage:
+        @staticmethod
+        def extract_text() -> str:
+            return (
+                "Phương thức thanh toán: Visa ···· 6278\n"
+                "Ngày ID giao dịch Số tiền Trạng thái thanh toán\n"
+                "28/10/2026 28536038986087147-28270933995930977 1.925.310 ₫ (VND) Đã thanh toán\n"
+                "Tổng số tiền đã lập hóa đơn 1.925.310 ₫ (VND)"
+            )
+
+    class FakeReader:
+        pages = [FakePage()]
+
+        def __init__(self, _stream) -> None:  # noqa: ANN001
+            pass
+
+    monkeypatch.setattr(reconcile, "PdfReader", FakeReader)
+    parsed = parse_invoice_pdf(
+        b"pdf",
+        file_name="B2B.pdf",
+        source_sha256="hash-6278",
+        account_hint="B2B",
+        jc_ad_account_id="",
+        vayxa_ad_account_id="",
+        card_last4="3036,6278",
+    )
+    assert len(parsed.line_items) == 1
+    assert parsed.card_last4 == "6278"
+    assert parsed.total == Decimal("1925310")
+
+
+def test_6278_match_allows_only_one_day_settlement_delay() -> None:
+    payment = reconcile.PaymentRow(
+        payment_id="ads_row_10",
+        transaction_date=date(2026, 10, 28),
+        posting_date=None,
+        amount=Decimal("100"),
+        currency="VND",
+        bank_fee=Decimal("0"),
+        fx_rate=None,
+        description="clear",
+        account_hint="",
+        reference="Card: phan quang huy, **6278",
+        note="",
+        source_row=10,
+        merchant_name="FACEBK *TEST",
+    )
+    invoice = {"account": "B2B", "invoice_id": "x", "invoice_date": "2026-10-27", "currency": "VND", "invoice_total": "100"}
+    details, exceptions = reconcile.match_invoices(
+        [invoice], [payment], date_window_days=7, rounding_tolerance=Decimal("1"), card_6278_date_grace_days=1
+    )
+    assert details[0]["status"] == "KHỚP"
+    assert exceptions == []
+
+    payment_two_days_late = reconcile.PaymentRow(
+        **{**payment.__dict__, "transaction_date": date(2026, 10, 29)}
+    )
+    details, exceptions = reconcile.match_invoices(
+        [invoice], [payment_two_days_late], date_window_days=7, rounding_tolerance=Decimal("1"), card_6278_date_grace_days=1
+    )
+    assert details[0]["status"] == "HÓA ĐƠN CHƯA GHÉP"
+    assert exceptions[0]["type"] == "invoice_unmatched"

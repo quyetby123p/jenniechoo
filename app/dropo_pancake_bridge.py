@@ -44,9 +44,12 @@ COL_SYNC_STATUS = "Sync status"
 SKIP_PREFIX = "BỎ QUA"
 HANOI_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
-# Giá SALE của storefront Jennie Choo: tính theo từng sản phẩm, giảm 15% và
-# cắt phần lẻ THB để khớp cách hiển thị trên checkout (2,298 → giảm 344 → 1,954).
+# Giá SALE legacy của storefront/landing cũ: tính theo từng sản phẩm, giảm 15%.
+# Riêng storefront JC hiện tại có chương trình giảm toàn site; mức mới được
+# áp dụng theo nguồn đơn ở WEB_SALE_PERCENT bên dưới để không ảnh hưởng nguồn
+# Dropo/VAYXA khác.
 SALE_PERCENT = 15
+WEB_SALE_PERCENT = 25
 SALE_PRODUCT_CODES = frozenset({
     "JC-A-146", "JC-A-158", "JC-Q-158",
     "JC-V-145", "JC-V-123", "JC-V-236",
@@ -227,7 +230,7 @@ class DropoPancakeBridge:
         if missing:
             return False, "Thiếu cấu hình: " + ", ".join(missing)
         if not self.pancake.is_configured():
-            return False, "Thiếu PANCAKE_SHOP_ID hoặc PANCAKE_ACCESS_TOKEN."
+            return False, "Thiếu PANCAKE_SHOP_ID hoặc PANCAKE_ACCESS_TOKEN/PANCAKE_API_KEY."
         if not self.sku_map:
             return False, f"Không đọc được SKU map tại {self.config.sku_map_path!r}."
         return True, ""
@@ -711,6 +714,21 @@ class DropoPancakeBridge:
             total += discount_thb * 100 * quantity
         return total
 
+    @classmethod
+    def _percent_discount_minor(cls, items: list[dict[str, Any]], percent: int) -> int:
+        """Tính giảm theo một tỷ lệ cố định trên mọi mã của storefront JC."""
+        total = 0
+        for item in items:
+            info = item.get("variation_info") or {}
+            retail_minor = cls._to_int(info.get("retail_price"))
+            quantity = cls._to_int(item.get("quantity"))
+            if retail_minor <= 0 or quantity <= 0:
+                continue
+            retail_thb = retail_minor // 100
+            discount_thb = retail_thb * int(percent) // 100
+            total += discount_thb * 100 * quantity
+        return total
+
     def _order_discount_minor(self, items: list[dict[str, Any]], total_minor: int) -> int:
         """Tính tổng giảm giá: tổng giá niêm yết trừ đi số khách trả.
 
@@ -738,7 +756,13 @@ class DropoPancakeBridge:
             return 0
         return discount
 
-    def _apply_item_discounts(self, items: list[dict[str, Any]], total_discount: int) -> None:
+    def _apply_item_discounts(
+        self,
+        items: list[dict[str, Any]],
+        total_discount: int,
+        *,
+        fixed_percent: int | None = None,
+    ) -> None:
         """Gắn giảm giá vào từng item để Pancake thực sự tính vào đơn.
 
         ``total_discount`` vẫn được giữ ở cấp đơn để audit, nhưng Pancake POS
@@ -748,6 +772,20 @@ class DropoPancakeBridge:
         """
         target = max(0, self._to_int(total_discount))
         if target <= 0:
+            return
+
+        if fixed_percent is not None:
+            for item in items:
+                info = item.get("variation_info") or {}
+                retail_minor = self._to_int(info.get("retail_price"))
+                quantity = self._to_int(item.get("quantity"))
+                if retail_minor <= 0 or quantity <= 0:
+                    continue
+                retail_thb = retail_minor // 100
+                unit_discount = retail_thb * int(fixed_percent) // 100 * 100
+                if unit_discount > 0:
+                    item["discount_each_product"] = unit_discount
+                    item["is_discount_percent"] = False
             return
 
         line_data: list[dict[str, int | dict[str, Any]]] = []
@@ -828,6 +866,18 @@ class DropoPancakeBridge:
                 f"không map được SKU nào từ {get('Selected SKUs', 'selected_skus')!r}"
             )
 
+        source_value = self._first_nonempty_cell(
+            row,
+            header,
+            "Nguồn",
+            "source",
+            "landing_url",
+            "Data source",
+            "Nguồn dữ liệu",
+            "nguon_du_lieu",
+        )
+        is_web_storefront = self._is_web_storefront_source(source_value)
+
         total_minor = self._to_minor(
             self._first_nonempty_cell(
                 row,
@@ -885,6 +935,8 @@ class DropoPancakeBridge:
             raw_address=raw_address,
             province=province,
             post_code=post_code,
+            district=str(get("Quận/Huyện", "district_name", "quan_huyen", "c_quan_huyen")).strip(),
+            commune=str(get("Phường/Xã", "commune_name", "phuong_xa", "c_phuong_xa")).strip(),
         )
         # The JC order-book has both the source `ma_don` and a separate
         # `Order ID` column populated later with the Pancake numeric ID. Pick
@@ -907,12 +959,23 @@ class DropoPancakeBridge:
             else self._build_custom_id(get("Thời gian", "created_at", "time"), phone)
         )
 
-        total_discount = self._order_discount_minor(items, total_minor)
-        self._apply_item_discounts(items, total_discount)
         subtotal = sum(
             self._to_int(i.get("variation_info", {}).get("retail_price"))
             * self._to_int(i.get("quantity"))
             for i in items
+        )
+        if is_web_storefront:
+            # The independent JC storefront now applies 25% to every product.
+            # Derive the Dropo/Pancake discount from the catalog retail price,
+            # not from a potentially stale Sheet total, so COD and POS always
+            # receive the same amount the customer saw online.
+            total_discount = self._percent_discount_minor(items, WEB_SALE_PERCENT)
+        else:
+            total_discount = self._order_discount_minor(items, total_minor)
+        self._apply_item_discounts(
+            items,
+            total_discount,
+            fixed_percent=WEB_SALE_PERCENT if is_web_storefront else None,
         )
         # Nếu landing cũ chưa biết SALE hoặc khách sửa tổng tiền, vẫn ép giá
         # phải thu về đúng mức giảm tối thiểu của các mã SALE.
@@ -962,6 +1025,11 @@ class DropoPancakeBridge:
         # sẽ thay bằng ID nguồn đơn thật trong trường order_sources.
         payload["ads_source"] = str(self.config.order_source_name or "Dropo").strip() or "Dropo"
         return payload
+
+    @staticmethod
+    def _is_web_storefront_source(value: Any) -> bool:
+        raw = str(value or "").strip()
+        return bool(re.match(r"^https?://th\.jcdejc\.com(?:/|$)", raw, re.IGNORECASE))
 
     @classmethod
     def _is_online_paid_order(cls, row: list[Any], header: list[str]) -> bool:
@@ -1077,6 +1145,8 @@ class DropoPancakeBridge:
         raw_address: str,
         province: str,
         post_code: str,
+        district: str = "",
+        commune: str = "",
     ) -> dict[str, Any]:
         """Bổ sung ID địa chỉ Pancake để đơn không bị báo thiếu địa chỉ.
 
@@ -1095,6 +1165,15 @@ class DropoPancakeBridge:
             return shipping_address
 
         postcode = re.sub(r"\D", "", str(post_code or ""))
+        # Some JC sheet rows contain the ZIP only at the end of the free-text
+        # address (or arrive with a header variant that is not mapped). Keep
+        # the geo lookup deterministic by recovering a Thai 5-digit postcode
+        # from that address instead of discarding an otherwise valid order.
+        if not postcode:
+            postcode_candidates = re.findall(r"(?<!\d)\d{5}(?!\d)", str(raw_address or ""))
+            if postcode_candidates:
+                postcode = postcode_candidates[-1]
+                shipping_address["post_code"] = postcode
         address_key = self._norm_geo_match(raw_address)
         province_rows = self._geo_rows("provinces", "", "")
         province_from_address = self._choose_geo_row(
@@ -1128,7 +1207,7 @@ class DropoPancakeBridge:
         district_rows = self._geo_rows("districts", province_id, "")
         district_row = self._choose_geo_row(
             district_rows,
-            "",
+            district,
             address_key,
             postcode=postcode,
             administrative_markers=("เขต", "อำเภอ", "อ.", "khet", "amphoe", "district"),
@@ -1151,12 +1230,33 @@ class DropoPancakeBridge:
         commune_rows = self._geo_rows("communes", province_id, district_id)
         commune_row = self._choose_geo_row(
             commune_rows,
-            "",
+            commune,
             address_key,
             postcode=postcode,
             administrative_markers=("แขวง", "ตำบล", "ต.", "khwaeng", "tambon", "subdistrict"),
         )
         if not commune_row:
+            self.logger.warning(
+                "Không map được phường/xã Pancake: province=%s district=%s postcode=%s "
+                "rows=%s sample=%s",
+                province_id,
+                district_id,
+                postcode,
+                len(commune_rows),
+                json.dumps(
+                    [
+                        {
+                            "id": row.get("id"),
+                            "name": row.get("name"),
+                            "name_en": row.get("name_en"),
+                            "keys": sorted(str(key) for key in row.keys()),
+                        }
+                        for row in commune_rows[:20]
+                    ],
+                    ensure_ascii=False,
+                    default=str,
+                ),
+            )
             raise ValidationError(
                 "không chuẩn hóa được phường/xã địa chỉ Thái từ địa chỉ tự do; "
                 "bổ sung tên phường/xã trong ô địa chỉ"
@@ -1211,13 +1311,54 @@ class DropoPancakeBridge:
 
         def names(row: dict[str, Any]) -> list[str]:
             raw: list[Any] = []
-            for value in (row.get("name"), row.get("name_en")):
-                raw.extend(str(value).split("/") if value is not None else [])
+            # Pancake documents ``name``/``name_en``. Some Thailand geo rows
+            # also expose a level-specific alias, so accept those aliases
+            # instead of silently missing a valid commune.
+            for key in (
+                "name",
+                "name_en",
+                "name_th",
+                "province_name",
+                "district_name",
+                "commune_name",
+                "commnue_name",
+                "ward_name",
+                "subdistrict_name",
+                "label",
+                "title",
+            ):
+                value = row.get(key)
+                if isinstance(value, dict):
+                    raw.extend(value.values())
+                elif isinstance(value, (list, tuple, set)):
+                    raw.extend(value)
+                elif value is not None:
+                    raw.append(value)
+            raw = [part for value in raw for part in str(value).split("/")]
             result: list[str] = []
             for value in raw:
                 value_key = cls._norm_geo_match(value)
                 if value_key:
                     result.append(value_key)
+                    # Pancake sometimes returns Thai administrative prefixes
+                    # in the name itself (e.g. ``ตำบลคลองสอง``), while the
+                    # checkout address commonly uses the marker separately
+                    # (``ตำบล/แขวง คลองสอง``). Keep both forms so the same
+                    # location can be matched in either representation.
+                    for prefix in (
+                        "จังหวัด",
+                        "อำเภอ",
+                        "เขต",
+                        "ตำบล",
+                        "แขวง",
+                        "จ.",
+                        "อ.",
+                        "ต.",
+                    ):
+                        prefix_key = cls._norm_geo_match(prefix)
+                        if value_key.startswith(prefix_key) and len(value_key) > len(prefix_key):
+                            result.append(value_key[len(prefix_key) :])
+                            break
             return result
 
         preferred_key = cls._norm_geo_match(preferred_name)
@@ -1232,7 +1373,13 @@ class DropoPancakeBridge:
         postcode_rows = [
             row
             for row in rows
-            if postcode and postcode in {str(code).strip() for code in (row.get("postcode") or [])}
+            if postcode
+            and postcode
+            in {
+                str(code).strip()
+                for code in cls._geo_postcode_values(row)
+                if str(code).strip()
+            }
         ]
         address_hits = [
             row
@@ -1279,6 +1426,17 @@ class DropoPancakeBridge:
         if len(postcode_rows) == 1:
             return postcode_rows[0]
         return None
+
+    @staticmethod
+    def _geo_postcode_values(row: dict[str, Any]) -> list[Any]:
+        """Return postcode values from current and legacy geo response shapes."""
+        for key in ("postcode", "post_code", "postal_code", "zip_code"):
+            value = row.get(key)
+            if isinstance(value, (list, tuple, set)):
+                return list(value)
+            if value not in (None, ""):
+                return [value]
+        return []
 
     # ──────────────────────────── sheet ─────────────────────────────
 

@@ -246,8 +246,14 @@ class TelegramAssistantBot:
                 f"- Tài khoản: {parsed.account or 'chưa xác định'}",
             ]
             if parsed.line_items:
+                detected_cards = sorted({
+                    str(item.get("card_last4", ""))
+                    for item in parsed.line_items
+                    if isinstance(item, dict) and item.get("card_last4")
+                })
+                card_text = ", ".join(detected_cards) or parsed.card_last4 or service.settings.fb_reconcile_card_last4
                 lines.extend([
-                    f"- Dạng: báo cáo Meta, đọc được {len(parsed.line_items)} giao dịch trên thẻ {service.settings.fb_reconcile_card_last4 or 'đã chọn'}",
+                    f"- Dạng: báo cáo Meta, đọc được {len(parsed.line_items)} giao dịch trên thẻ {card_text or 'đã chọn'}",
                     f"- Tổng các giao dịch trong PDF: {parsed.total if parsed.total is not None else 'chưa đọc được'} {parsed.currency}",
                 ])
             else:
@@ -269,9 +275,38 @@ class TelegramAssistantBot:
             await message.answer(f"Không xử lý được PDF: {str(exc)[:240]}")
 
     async def handle_text_message(self, message: Message) -> None:
+        if await self._handle_card_payment_import_text(message, str(message.text or "")):
+            return
         if await self._handle_fb_reconcile_text(message, str(message.text or "")):
             return
         await self._handle_message_by_parser(message)
+
+    async def _handle_card_payment_import_text(self, message: Message, raw: str) -> bool:
+        service = self.fb_reconcile_service
+        if not service or not self._is_authorized(message.from_user.id if message.from_user else None):
+            return False
+        if not self._is_private_chat(message) or not parse_card_payment_import_command(raw):
+            return False
+        if not service.enabled():
+            await message.answer("Job thanh toán thẻ đang tắt. Cần bật `FB_RECONCILE_ENABLED=1`.")
+            return True
+        try:
+            await message.answer("Em nhận lệnh `Thanh toán thẻ`, đang kiểm tra hai tab nguồn và chỉ bổ sung dòng chưa có vào ADS.")
+            result = await asyncio.to_thread(service.import_card_payments)
+            counts = result.get("counts_by_card", {})
+            reply = (
+                "Đã nhập thanh toán thẻ vào ADS.\n"
+                f"- Thêm: {result.get('written_rows', 0)} dòng (3036: {counts.get('3036', 0)}, 6278: {counts.get('6278', 0)})\n"
+                f"- Bỏ qua dòng đã có: {result.get('duplicate_rows', 0)}\n"
+                f"- Từ ngày: {result.get('source_start_date', '')}"
+            )
+            if result.get("written_range"):
+                reply += f"\n- Vùng ghi: ADS!{result['written_range']}"
+            await self._send_and_log(message.chat.id, raw_text=raw, intent="fb_card_payment_import", reply=reply)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.exception("FB card payment import failed: %s", exc)
+            await message.answer(f"Nhập thanh toán thẻ thất bại: {str(exc)[:240]}")
+        return True
 
     async def _handle_fb_reconcile_text(self, message: Message, raw: str) -> bool:
         service = self.fb_reconcile_service
@@ -2019,6 +2054,7 @@ class TelegramAssistantBot:
             "- /run report|reconcile cod|reconcile sheet|media sheet\n"
             "- /ask <câu hỏi bất kỳ>\n"
             "- /task add|update|done|list|report|week|pending\n"
+            "- Thanh toán thẻ: bổ sung giao dịch 3036/6278 còn thiếu vào tab ADS\n"
             "- /fb_reconcile start|status|run|cancel\n"
             "- Gửi 2 PDF hóa đơn Facebook trong chat riêng rồi chạy /fb_reconcile run\n"
             "- Lưu việc: `lưu việc: <tên việc>` (chỉ tin nhắn có câu lệnh này mới tạo task)\n"
@@ -2670,6 +2706,10 @@ def parse_fb_reconcile_command(raw: str) -> tuple[str, str] | None:
     if not ("hoa don" in normalized or "facebook" in normalized):
         return None
     return "start", text
+
+
+def parse_card_payment_import_command(raw: str) -> bool:
+    return _normalize_question_text(raw) == "thanh toan the"
 
 
 def _extract_related_topic_text(item: Any) -> str:

@@ -664,6 +664,42 @@ def test_geo_match_uu_tien_dia_chi_khi_zip_lech():
     assert chosen["id"] == "sangkha"
 
 
+def test_geo_match_ten_phuong_co_tien_to_thai_khi_dia_chi_tach_marker():
+    bridge, _, _ = build_bridge([HEADER])
+    rows = [
+        {"id": "คลองสอง", "name": "ตำบลคลองสอง", "postcode": [12120]},
+        {"id": "คลองสาม", "name": "ตำบลคลองสาม", "postcode": [12120]},
+    ]
+
+    chosen = bridge._choose_geo_row(
+        rows,
+        "",
+        bridge._norm_geo_match("72/20 ตำบล/แขวง คลองสอง อำเภอ/เขต คลองหลวง"),
+        postcode="12120",
+        administrative_markers=("แขวง", "ตำบล", "ต.", "tambon", "subdistrict"),
+    )
+
+    assert chosen["id"] == "คลองสอง"
+
+
+def test_geo_match_nhan_alias_phuong_xa_va_zip_dang_chuoi():
+    bridge, _, _ = build_bridge([HEADER])
+    rows = [
+        {"id": "คลองสอง", "ward_name": "ตำบลคลองสอง", "postal_code": "12120"},
+        {"id": "คลองสาม", "ward_name": "ตำบลคลองสาม", "postal_code": "12120"},
+    ]
+
+    chosen = bridge._choose_geo_row(
+        rows,
+        "",
+        bridge._norm_geo_match("ตำบล/แขวง คลองสอง อำเภอ/เขต คลองหลวง"),
+        postcode="12120",
+        administrative_markers=("แขวง", "ตำบล", "ต."),
+    )
+
+    assert chosen["id"] == "คลองสอง"
+
+
 # ───────────────────────────── build_payload ─────────────────────────────
 
 
@@ -678,6 +714,41 @@ def test_payload_chuan_hoa_sdt_va_tong_tien():
     assert payload["items"][0]["quantity"] == 2
     assert payload["cod"] == 233800
     assert payload["charged_by_card"] == 0
+
+
+def test_payload_tu_lay_zip_5_so_o_cuoi_dia_chi_thai():
+    bridge, _, _ = build_bridge(
+        [HEADER],
+        pancake=GeoFakePancake(),
+        sku_map=SKU_MAP,
+    )
+    row = make_row(**{
+        "ที่อยู่เต็ม / Address + ZIP": "889/7 บางโพงพาง ยานนาวา กรุงเทพมหานคร, 10120",
+        "รหัสไปรษณีย์ / ZIP": "",
+    })
+
+    payload = bridge.build_order_payload(row, HEADER)
+
+    assert payload["shipping_address"]["post_code"] == "10120"
+    assert payload["shipping_address"]["commune_id"] == "66_R0000014"
+
+
+def test_payload_uu_tien_phuong_xa_va_quan_huyen_da_co_tren_sheet():
+    header = HEADER + ["จังหวัด / Province", "Quận/Huyện", "Phường/Xã"]
+    row = make_row(**{
+        "ที่อยู่เต็ม / Address + ZIP": "889/7 อาคารพักอาศัย 10120",
+        "รหัสไปรษณีย์ / ZIP": "",
+    }) + ["กรุงเทพมหานคร", "ยานนาวา", "บางโพงพาง"]
+    bridge, _, _ = build_bridge(
+        [header],
+        pancake=GeoFakePancake(),
+        sku_map=SKU_MAP,
+    )
+
+    payload = bridge.build_order_payload(row, header)
+
+    assert payload["shipping_address"]["district_id"] == "66_R589"
+    assert payload["shipping_address"]["commune_id"] == "66_R0000014"
 
 
 def test_jc_online_paid_order_ghi_nhan_tien_da_thanh_toan_bang_the():
@@ -1208,6 +1279,32 @@ def test_bundle2_giam_dung_10_phan_tram():
     assert payload["total_discount"] == 26000
     assert payload["total_price"] == 233800
     assert payload["total_price"] + payload["total_discount"] == 259800
+
+
+def test_web_storefront_giam_25_phan_tram_cho_moi_ma():
+    payload = priced_payload(
+        **{
+            "Nguồn": "https://th.jcdejc.com/?jcpost=1",
+            "Order value": "975",
+        }
+    )
+    assert gia_niem_yet(payload) == 259800
+    assert payload["total_discount"] == 64800
+    assert payload["total_price"] == 195000
+    assert payload["items"][0]["discount_each_product"] == 32400
+    assert payload["items"][0]["is_discount_percent"] is False
+
+
+def test_web_storefront_ap_dung_25_ca_voi_ma_sale_cu():
+    payload = sale_priced_payload(
+        **{
+            "Nguồn": "https://th.jcdejc.com/?jcpost=1",
+            "Order value": "1200",
+        }
+    )
+    assert payload["total_discount"] == 80000
+    assert payload["total_price"] == 240000
+    assert payload["items"][0]["discount_each_product"] == 40000
 
 
 def test_khuyen_mai_duoc_gan_vao_tung_dong_hang_de_pancake_tinh_dung():

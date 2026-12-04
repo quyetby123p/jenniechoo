@@ -150,7 +150,9 @@
     ],
     "display_id_paths": [
       "custom_id",
-      "display_id"
+      "display_id",
+      "code",
+      "order_code"
     ],
     "order_id_paths": [
       "id"
@@ -158,3 +160,4 @@
     "amount_minor_unit_factor": 1
   }
 }
+

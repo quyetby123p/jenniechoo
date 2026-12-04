@@ -728,12 +728,22 @@ class ReconcileCodSheetService:
                         },
                     ]
                 )
-        self._request_json(
-            "POST",
-            f"{self._SHEETS_API_BASE}/{spreadsheet_id}:batchUpdate",
-            headers=headers,
-            data={"requests": requests},
-        )
+        try:
+            self._request_json(
+                "POST",
+                f"{self._SHEETS_API_BASE}/{spreadsheet_id}:batchUpdate",
+                headers=headers,
+                data={"requests": requests},
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Merging is presentation-only. Google Sheets rejects mergeCells
+            # when a filter/filter view covers the target rows; the data rows
+            # have already been written and must still count as a successful
+            # product sync.
+            self.logger.warning(
+                "Bo qua merge/can giua tab san pham vi Google Sheets tu choi thao tac: %s",
+                exc,
+            )
 
     def _ensure_product_return_status_rule(
         self,
@@ -1191,8 +1201,8 @@ class ReconcileCodSheetService:
             product_lines = record.get("product_lines", [])
             if not isinstance(product_lines, list):
                 continue
-            pancake_display_id = str(record.get("pancake_display_id", "")).strip()
-            pancake_order_id = str(record.get("pancake_order_id", "")).strip()
+            pancake_display_id = self._clean_text(record.get("pancake_display_id", ""))
+            pancake_order_id = self._clean_text(record.get("pancake_order_id", ""))
             pos_order_code = pancake_display_id or pancake_order_id
             label = self._resolve_sheet_label(record, pos_order_code)
             detail_settlement = self._format_date(
@@ -1723,8 +1733,8 @@ class ReconcileCodSheetService:
         return last_occupied_row + 1
 
     def _build_row_values(self, record: dict[str, Any], *, settlement_date: str) -> list[Any]:
-        pancake_display_id = str(record.get("pancake_display_id", "")).strip()
-        pancake_order_id = str(record.get("pancake_order_id", "")).strip()
+        pancake_display_id = self._clean_text(record.get("pancake_display_id", ""))
+        pancake_order_id = self._clean_text(record.get("pancake_order_id", ""))
         pos_order_code = pancake_display_id or pancake_order_id
         col_b = self._resolve_sheet_label(record, pos_order_code)
         td_awb = str(record.get("td_awb", "")).strip()
@@ -1787,7 +1797,7 @@ class ReconcileCodSheetService:
 
     @staticmethod
     def _resolve_sheet_label(record: dict[str, Any], pos_order_code: str) -> str:
-        explicit = str(record.get("pancake_sheet_label", "")).strip()
+        explicit = ReconcileCodSheetService._clean_text(record.get("pancake_sheet_label", ""))
         if explicit:
             return explicit
 
@@ -1801,6 +1811,15 @@ class ReconcileCodSheetService:
         if normalized_code.startswith(("VX", "VXV")):
             return "DA-TL.VX"
         return ""
+
+    @staticmethod
+    def _clean_text(value: Any) -> str:
+        if value is None:
+            return ""
+        text = str(value).strip()
+        if text.lower() in {"none", "null", "nan"}:
+            return ""
+        return text
 
     def _request_json(
         self,

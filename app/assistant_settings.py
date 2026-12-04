@@ -44,9 +44,16 @@ class AssistantSettings:
     sheets_spreadsheet_id: str
     sheets_gid: int
     internal_qa_enabled: bool = True
-    fb_reconcile_enabled: bool = False
+    fb_reconcile_enabled: bool = True
     fb_reconcile_sheet_id: str = "1fpXeSkAtC1otiHVp-ziAfqIn2b7DDQbN57DxWr-AGRY"
     fb_reconcile_legacy_sheet_id: str = "11CFuyMjJixR-rMQk0haoFqec8R6j45z5LG74pVX47dE"
+    fb_reconcile_ads_sheet_name: str = "ADS"
+    fb_card_payment_source_sheet_id: str = "1VgasS9c_O9MR-wTIfg2p9foIAYGCQd_5c2bJI7txXMk"
+    fb_card_payment_source_pingpong_sheet_name: str = "Sao kê Thanh toán Thẻ Pingpong yousufuddinpradeep268@gmail.com"
+    fb_card_payment_source_airwallex_sheet_name: str = "Transaction_Reconciliation_Report  Thẻ airwallex"
+    fb_card_payment_start_date: str = "2026-10-27"
+    fb_card_payment_target_sheet_name: str = "ADS"
+    fb_reconcile_card_6278_date_grace_days: int = 1
     fb_reconcile_jc_ad_account_id: str = ""
     fb_reconcile_vayxa_ad_account_id: str = ""
     fb_reconcile_card_last4: str = "3036"
@@ -291,7 +298,7 @@ def load_assistant_settings(project_root: Path | None = None) -> AssistantSettin
         min_value=0,
         max_value=2_147_483_647,
     )
-    fb_reconcile_enabled = _parse_bool(os.getenv("FB_RECONCILE_ENABLED", "0"), default=False)
+    fb_reconcile_enabled = _parse_bool(os.getenv("FB_RECONCILE_ENABLED", "1"), default=True)
     fb_reconcile_sheet_id = os.getenv("FB_RECONCILE_SHEET_ID", "").strip()
     # Migrate the old auxiliary workbook even when a production secret still
     # contains its ID; the source of truth is the ADS tab in the main workbook.
@@ -300,6 +307,33 @@ def load_assistant_settings(project_root: Path | None = None) -> AssistantSettin
     fb_reconcile_legacy_sheet_id = (
         os.getenv("FB_RECONCILE_LEGACY_SHEET_ID", "11CFuyMjJixR-rMQk0haoFqec8R6j45z5LG74pVX47dE").strip()
         or "11CFuyMjJixR-rMQk0haoFqec8R6j45z5LG74pVX47dE"
+    )
+    fb_reconcile_ads_sheet_name = os.getenv("FB_RECONCILE_ADS_SHEET_NAME", "ADS").strip() or "ADS"
+    fb_card_payment_source_sheet_id = (
+        os.getenv("FB_CARD_PAYMENT_SOURCE_SHEET_ID", "1VgasS9c_O9MR-wTIfg2p9foIAYGCQd_5c2bJI7txXMk").strip()
+        or "1VgasS9c_O9MR-wTIfg2p9foIAYGCQd_5c2bJI7txXMk"
+    )
+    fb_card_payment_source_pingpong_sheet_name = (
+        os.getenv(
+            "FB_CARD_PAYMENT_SOURCE_PINGPONG_SHEET_NAME",
+            "Sao kê Thanh toán Thẻ Pingpong yousufuddinpradeep268@gmail.com",
+        ).strip()
+        or "Sao kê Thanh toán Thẻ Pingpong yousufuddinpradeep268@gmail.com"
+    )
+    fb_card_payment_source_airwallex_sheet_name = (
+        os.getenv(
+            "FB_CARD_PAYMENT_SOURCE_AIRWALLEX_SHEET_NAME",
+            "Transaction_Reconciliation_Report  Thẻ airwallex",
+        ).strip()
+        or "Transaction_Reconciliation_Report  Thẻ airwallex"
+    )
+    fb_card_payment_start_date = os.getenv("FB_CARD_PAYMENT_START_DATE", "2026-10-27").strip() or "2026-10-27"
+    fb_card_payment_target_sheet_name = os.getenv("FB_CARD_PAYMENT_TARGET_SHEET_NAME", "ADS").strip() or "ADS"
+    fb_reconcile_card_6278_date_grace_days = _parse_int(
+        os.getenv("FB_RECONCILE_CARD_6278_DATE_GRACE_DAYS", "1"),
+        default=1,
+        min_value=0,
+        max_value=7,
     )
     fb_reconcile_jc_ad_account_id = os.getenv("FB_RECONCILE_JC_AD_ACCOUNT_ID", "").strip()
     fb_reconcile_vayxa_ad_account_id = os.getenv("FB_RECONCILE_VAYXA_AD_ACCOUNT_ID", "").strip()
@@ -441,6 +475,13 @@ def load_assistant_settings(project_root: Path | None = None) -> AssistantSettin
     fb_reconcile_enabled=fb_reconcile_enabled,
         fb_reconcile_sheet_id=fb_reconcile_sheet_id,
         fb_reconcile_legacy_sheet_id=fb_reconcile_legacy_sheet_id,
+        fb_reconcile_ads_sheet_name=fb_reconcile_ads_sheet_name,
+        fb_card_payment_source_sheet_id=fb_card_payment_source_sheet_id,
+        fb_card_payment_source_pingpong_sheet_name=fb_card_payment_source_pingpong_sheet_name,
+        fb_card_payment_source_airwallex_sheet_name=fb_card_payment_source_airwallex_sheet_name,
+        fb_card_payment_start_date=fb_card_payment_start_date,
+        fb_card_payment_target_sheet_name=fb_card_payment_target_sheet_name,
+        fb_reconcile_card_6278_date_grace_days=fb_reconcile_card_6278_date_grace_days,
         fb_reconcile_jc_ad_account_id=fb_reconcile_jc_ad_account_id,
         fb_reconcile_vayxa_ad_account_id=fb_reconcile_vayxa_ad_account_id,
         fb_reconcile_card_last4=fb_reconcile_card_last4,

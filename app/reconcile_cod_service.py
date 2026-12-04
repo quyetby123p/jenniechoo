@@ -740,17 +740,17 @@ class ReconcileCodService:
                 factor=pc_amount_factor,
             )
             status_value = self._to_optional_int(self._extract_first_value(order, status_paths_pc))
-            display_id = str(self._extract_first_value(order, display_id_paths_pc)).strip()
-            order_id = str(self._extract_first_value(order, id_paths_pc)).strip()
+            display_id = self._clean_text(self._extract_first_value(order, display_id_paths_pc))
+            order_id = self._clean_text(self._extract_first_value(order, id_paths_pc))
 
             info = {
                 "order": order,
                 "order_id": order_id,
                 "display_id": display_id,
                 "status": status_value,
-                "profile": str(order.get("_reconcile_pancake_profile", "")).strip(),
+                "profile": self._clean_text(order.get("_reconcile_pancake_profile", "")),
                 "shop_id": self._to_optional_int(order.get("_reconcile_pancake_shop_id")),
-                "sheet_label": str(order.get("_reconcile_sheet_label", "")).strip(),
+                "sheet_label": self._clean_text(order.get("_reconcile_sheet_label", "")),
             }
             pancake_meta[id(order)] = info
             if order_id:
@@ -1010,12 +1010,12 @@ class ReconcileCodService:
 
             matched = candidates[0]
             meta = pancake_meta.get(id(matched), {})
-            record["pancake_order_id"] = str(meta.get("order_id", "")).strip()
-            record["pancake_display_id"] = str(meta.get("display_id", "")).strip()
+            record["pancake_order_id"] = self._clean_text(meta.get("order_id", ""))
+            record["pancake_display_id"] = self._clean_text(meta.get("display_id", ""))
             record["pancake_status"] = meta.get("status")
-            record["pancake_profile"] = str(meta.get("profile", "")).strip()
+            record["pancake_profile"] = self._clean_text(meta.get("profile", ""))
             record["pancake_shop_id"] = meta.get("shop_id")
-            record["pancake_sheet_label"] = str(meta.get("sheet_label", "")).strip()
+            record["pancake_sheet_label"] = self._clean_text(meta.get("sheet_label", ""))
 
             if target_status_int is None:
                 record["match_result"] = "unmapped_status"
@@ -1086,7 +1086,7 @@ class ReconcileCodService:
             if isinstance(product_lines, list) and product_lines:
                 line_count += len(product_lines)
                 continue
-            display_id = str(record.get("pancake_display_id", "")).strip() or order_id
+            display_id = self._clean_text(record.get("pancake_display_id", "")) or order_id
             if display_id and display_id not in missing_orders:
                 missing_orders.append(display_id)
         return {
@@ -1656,6 +1656,16 @@ class ReconcileCodService:
         if not raw:
             return ""
         return re.sub(r"[^A-Z0-9]", "", raw)
+
+    @staticmethod
+    def _clean_text(value: Any) -> str:
+        """Return text values without API null sentinels such as the string 'None'."""
+        if value is None:
+            return ""
+        text = str(value).strip()
+        if text.lower() in {"none", "null", "nan"}:
+            return ""
+        return text
 
     @staticmethod
     def _normalize_phone(value: Any) -> str:
