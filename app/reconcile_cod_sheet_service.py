@@ -1968,7 +1968,14 @@ class ReconcileCodSheetService:
         normalized = re.sub(r"\s+", " ", normalized).strip()
         if normalized in {"success", "giao hang thanh cong", "giao thanh cong", "da giao hang"}:
             return "Giao hàng thành công"
-        if normalized in {"returned", "da hoan hang", "hoan hang thanh cong", "da tra hang"}:
+        if normalized in {
+            "returned",
+            "being_returned",
+            "being returned",
+            "da hoan hang",
+            "hoan hang thanh cong",
+            "da tra hang",
+        }:
             return "Hoàn hàng thành công"
         if normalized in {"returning", "dang hoan hang", "dang tra hang"}:
             return "Đang hoàn hàng"
