@@ -110,6 +110,38 @@ def test_request_uses_access_token_when_available(tmp_path: Path, monkeypatch: p
     assert captured_params.get("access_token") == "token_dummy"
 
 
+def test_request_falls_back_to_api_key_when_access_token_is_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _dummy_settings(
+        tmp_path,
+        pancake_api_key="key_dummy",
+        pancake_access_token="expired_token",
+    )
+    client = PancakePosClient(settings=settings, logger=logging.getLogger("test"))
+    captured_params: list[dict[str, object]] = []
+
+    class _FakeResponse:
+        def __init__(self, text: str) -> None:
+            self.status_code = 200
+            self.text = text
+
+    def fake_http_request(method: str, url: str, *, params=None, json=None, timeout=None):  # noqa: ANN001
+        del method, url, json, timeout
+        current = dict(params or {})
+        captured_params.append(current)
+        if current.get("access_token"):
+            return _FakeResponse('{"success": false, "message": "access_token is invalid"}')
+        return _FakeResponse('{"success": true, "shops": []}')
+
+    monkeypatch.setattr("app.pancake_pos_client.requests.request", fake_http_request)
+    assert client.list_shops() == []
+    assert captured_params == [
+        {"access_token": "expired_token"},
+        {"api_key": "key_dummy"},
+    ]
+
+
 def test_fetch_all_orders_for_range_returns_all_pages(tmp_path: Path) -> None:
     settings = _dummy_settings(tmp_path)
     client = PancakePosClient(settings=settings, logger=logging.getLogger("test"))

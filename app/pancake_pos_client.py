@@ -36,13 +36,49 @@ class PancakePosClient:
                 "Chưa có mã truy cập Pancake POS. Anh điền PANCAKE_ACCESS_TOKEN hoặc PANCAKE_API_KEY."
             )
 
+        credentials: list[tuple[str, str]] = []
+        if self.settings.pancake_access_token:
+            credentials.append(("access_token", self.settings.pancake_access_token))
+        if self.settings.pancake_api_key:
+            credentials.append(("api_key", self.settings.pancake_api_key))
+
+        for index, (credential_name, credential_value) in enumerate(credentials):
+            try:
+                return self._request_with_credential(
+                    method,
+                    path,
+                    params=params,
+                    data=data,
+                    credential_name=credential_name,
+                    credential_value=credential_value,
+                )
+            except PancakeApiError as exc:
+                has_fallback = index < len(credentials) - 1
+                if credential_name == "access_token" and has_fallback and self._is_credential_error(exc):
+                    self.logger.warning(
+                        "Pancake access token khong hop le; chuyen sang API key du phong."
+                    )
+                    continue
+                raise
+
+        raise PancakeApiError("Pancake API không trả về kết quả.")
+
+    def _request_with_credential(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+        credential_name: str,
+        credential_value: str,
+    ) -> dict[str, Any]:
+        """Gọi Pancake bằng một credential, không ghi credential ra log."""
+
         url = f"{self.base_url}{path}"
         request_params = dict(params or {})
         request_data = dict(data or {})
-        if self.settings.pancake_access_token:
-            request_params["access_token"] = self.settings.pancake_access_token
-        else:
-            request_params["api_key"] = self.settings.pancake_api_key
+        request_params[credential_name] = credential_value
 
         attempts = max(1, self.settings.retry_max)
         for attempt in range(1, attempts + 1):
@@ -75,6 +111,24 @@ class PancakePosClient:
             return payload
 
         raise PancakeApiError("Pancake API lỗi không xác định.")
+
+    @staticmethod
+    def _is_credential_error(error: PancakeApiError) -> bool:
+        """Chỉ fallback khi lỗi cho thấy credential hiện tại đã hết hạn/sai."""
+        message = str(error).lower()
+        markers = (
+            "(401)",
+            "(403)",
+            "unauthorized",
+            "forbidden",
+            "access_token is invalid",
+            "invalid access token",
+            "access token is expired",
+            "token is expired",
+            "api key is invalid",
+            "invalid api key",
+        )
+        return any(marker in message for marker in markers)
 
     def _sleep_for_retry(self, attempt: int) -> None:
         import time
