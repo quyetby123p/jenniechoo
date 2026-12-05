@@ -7,14 +7,17 @@ import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import time
 from typing import Any
 import unicodedata
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from app.pancake_pos_client import PancakePosClient
 from app.settings import Settings
+from app.thai_sku_catalog import ThaiSkuCatalog, ThaiSkuCatalogError, load_catalog
 from app.thai_duong_cod_client import ThaiDuongCodClient
 from app.utils import dump_json, load_json, now_utc_iso
 
@@ -33,6 +36,9 @@ class PancakeToThaiDuongSyncService:
         self.thai_duong = thai_duong_client
         self._product_cache_at: datetime | None = None
         self._product_index: dict[str, list[dict[str, Any]]] = {}
+        self._thai_sku_catalog_loaded = False
+        self._thai_sku_catalog: ThaiSkuCatalog | None = None
+        self._remote_order_lookup_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._ensure_layout()
 
     def _ensure_layout(self) -> None:
@@ -57,6 +63,7 @@ class PancakeToThaiDuongSyncService:
         payload_template = self._load_payload_template()
         poll_cfg = cfg.get("poll", {}) if isinstance(cfg.get("poll"), dict) else {}
         notify_cfg = cfg.get("notify", {}) if isinstance(cfg.get("notify"), dict) else {}
+        cancel_cfg = self._resolve_cancel_status_sync_cfg(cfg)
         overlap_seconds = self._to_int(poll_cfg.get("cursor_overlap_seconds"), fallback=120)
         max_lookback_hours = self._to_int(poll_cfg.get("max_lookback_hours"), fallback=24)
         manual_order_lookup_hours = max(1, self._to_int(poll_cfg.get("manual_order_lookup_hours"), fallback=24 * 30))
@@ -95,6 +102,7 @@ class PancakeToThaiDuongSyncService:
                     "failed": 0,
                     "errors": [],
                     "created_order_ids": [],
+                    "created_order_links": [],
                     "processed_order_ids": [],
                     "run_path": "",
                     "notify": False,
@@ -164,6 +172,7 @@ class PancakeToThaiDuongSyncService:
             "failed": 0,
             "errors": [],
             "created_order_ids": [],
+            "created_order_links": [],
             "processed_order_ids": [],
             "print_note_synced": 0,
             "print_note_failed": 0,
@@ -172,9 +181,22 @@ class PancakeToThaiDuongSyncService:
             "payment_synced": 0,
             "payment_skipped": 0,
             "payment_failed": 0,
-            "pancake_auto_confirmed": 0,
-            "pancake_auto_confirm_failed": 0,
-            "manual_order_code": normalized_manual_order_code,
+            "dropo_status_synced": 0,
+            "dropo_status_failed": 0,
+            "products_synced": 0,
+            "products_skipped": 0,
+                "products_failed": 0,
+                "pancake_auto_confirmed": 0,
+                "pancake_auto_confirm_failed": 0,
+                "pancake_cancelled_processed": 0,
+                "cancel_status_synced": 0,
+                "cancel_status_skipped": 0,
+                "cancel_status_not_found": 0,
+                "cancel_status_failed": 0,
+                "cancel_watch_checked": 0,
+                "cancel_watch_detected": 0,
+                "cancel_watch_failed": 0,
+                "manual_order_code": normalized_manual_order_code,
             "run_path": "",
             "notify": False,
             "notify_max_error_lines": self._to_int(notify_cfg.get("max_error_lines"), fallback=10),
@@ -217,8 +239,10 @@ class PancakeToThaiDuongSyncService:
 
         if not isinstance(orders, list):
             orders = []
-        summary["fetched"] = len(orders)
-        sorted_orders = self._sort_orders_by_created_at(orders, cfg)
+        recent_orders = list(orders)
+        summary["fetched"] = len(recent_orders)
+        summary["cancel_scan_fetched"] = 0
+        sorted_orders = self._sort_orders_by_created_at(recent_orders, cfg)
         if normalized_manual_order_code:
             filtered_orders: list[dict[str, Any]] = []
             for order in sorted_orders:
@@ -231,15 +255,40 @@ class PancakeToThaiDuongSyncService:
             sorted_orders = filtered_orders
             summary["fetched_matched"] = len(filtered_orders)
             if not filtered_orders:
+                # A newly created Pancake order can be visible in the UI while
+                # the list endpoint has not indexed it yet. When the caller
+                # provides the internal order_id, fetch the authoritative
+                # detail payload directly before declaring it missing.
+                detail_getter = getattr(self.pancake, "get_order_detail", None)
+                if callable(detail_getter):
+                    try:
+                        detail_order = detail_getter(normalized_manual_order_code)
+                    except Exception as exc:  # noqa: BLE001
+                        self.logger.debug(
+                            "Khong lay duoc chi tiet Pancake cho ma thu cong %s: %s",
+                            normalized_manual_order_code,
+                            exc,
+                        )
+                        detail_order = None
+                    if isinstance(detail_order, dict) and detail_order:
+                        filtered_orders = [detail_order]
+                        sorted_orders = filtered_orders
+                        summary["fetched_matched"] = 1
+            if not filtered_orders:
                 summary["ok"] = False
                 summary["failed"] = 1
                 summary["errors"] = [f"Không tìm thấy đơn Pancake mã {normalized_manual_order_code} trong dữ liệu gần đây."]
                 summary["notify"] = True
                 return self._finalize_run(summary, state)
+        auto_confirm_error_store = state.get("pancake_auto_confirm_errors", {})
+        if not isinstance(auto_confirm_error_store, dict):
+            auto_confirm_error_store = {}
+            state["pancake_auto_confirm_errors"] = auto_confirm_error_store
         self._auto_confirm_pancake_orders(
             orders=sorted_orders,
             cfg=cfg,
             summary=summary,
+            error_store=auto_confirm_error_store,
         )
         processed_store = state.get("processed_order_ids", {})
         if not isinstance(processed_store, dict):
@@ -250,12 +299,39 @@ class PancakeToThaiDuongSyncService:
         payment_fingerprint_store = state.get("processed_order_payment_fingerprints", {})
         if not isinstance(payment_fingerprint_store, dict):
             payment_fingerprint_store = {}
+        payment_error_store = state.get("processed_order_payment_errors", {})
+        if not isinstance(payment_error_store, dict):
+            payment_error_store = {}
+        content_fingerprint_store = state.get("processed_order_content_fingerprints", {})
+        if not isinstance(content_fingerprint_store, dict):
+            content_fingerprint_store = {}
+        content_error_store = state.get("processed_order_content_errors", {})
+        if not isinstance(content_error_store, dict):
+            content_error_store = {}
+        cancel_error_store = state.get("processed_order_cancel_errors", {})
+        if not isinstance(cancel_error_store, dict):
+            cancel_error_store = {}
+        cancel_watch_store = state.get("cancel_watch_order_ids", {})
+        if not isinstance(cancel_watch_store, dict):
+            cancel_watch_store = {}
         local_processed_ids = set(str(key).strip() for key in processed_store.keys() if str(key).strip())
         max_seen_ts = cursor_ts
         manual_force_retry_failed = bool(normalized_manual_order_code)
+        cancel_watch_orders = self._collect_cancel_watch_orders(
+            state=state,
+            cfg=cfg,
+            excluded_order_ids={
+                self._extract_order_id(item, cfg)
+                for item in sorted_orders
+                if isinstance(item, dict) and self._extract_order_id(item, cfg)
+            },
+            summary=summary,
+        )
+        sorted_orders.extend(cancel_watch_orders)
+        max_processable_orders = max_batch + len(cancel_watch_orders)
 
         for order in sorted_orders:
-            if summary["considered"] >= max_batch:
+            if summary["considered"] >= max_processable_orders:
                 break
             if not isinstance(order, dict):
                 continue
@@ -271,14 +347,84 @@ class PancakeToThaiDuongSyncService:
                 summary["failed"] += 1
                 summary["errors"].append("Bỏ qua đơn Pancake thiếu order_id.")
                 continue
+
+            # The orders list can omit Dropo source fields. Detail is the
+            # source of truth before status decisions and SKU mapping.
+            order = self._hydrate_pancake_order_for_sync(order=order, cfg=cfg)
+            order_code = self._extract_order_code(order, cfg) or order_code
+
+            order_fingerprint = self._order_fingerprint(order, cfg)
+            if self._is_pancake_cancelled(order, cfg):
+                known_cancel_error = cancel_error_store.get(order_id)
+                suppress_repeated_cancel_error = False
+                if isinstance(known_cancel_error, dict) and not manual_force_retry_failed:
+                    known_fp = str(known_cancel_error.get("fingerprint") or "").strip()
+                    if known_fp and known_fp == order_fingerprint:
+                        if not self._should_retry_failed_order(
+                            known_cancel_error,
+                            retry_minutes=failed_order_retry_minutes,
+                            now=started_at,
+                        ):
+                            summary["skipped_repeated_error"] += 1
+                            continue
+                        suppress_repeated_cancel_error = True
+                try:
+                    self._sync_cancelled_order_to_thai_duong(
+                        order_id=order_id,
+                        order_code=order_code,
+                        cfg=cfg,
+                        summary=summary,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if suppress_repeated_cancel_error:
+                        summary["skipped_repeated_error"] += 1
+                    else:
+                        summary["cancel_status_failed"] += 1
+                        self.logger.warning(
+                            "Đồng bộ huỷ Thái Dương lỗi cho đơn %s: %s",
+                            order_code or order_id,
+                            exc,
+                        )
+                    self._mark_failed_order(
+                        failed_store=cancel_error_store,
+                        order_id=order_id,
+                        order_code=order_code,
+                        fingerprint=order_fingerprint,
+                        error=str(exc),
+                    )
+                else:
+                    cancel_error_store.pop(order_id, None)
+                    # A cancelled Pancake order must never fall through to create/update content.
+                    cancel_watch_store.pop(order_id, None)
+                    local_processed_ids.add(order_id)
+                    processed_store[order_id] = now_utc_iso()
+                    summary["pancake_cancelled_processed"] += 1
+                    summary["processed_order_ids"].append(order_id)
+                continue
             if order_id in local_processed_ids:
                 summary["skipped_local_duplicate"] += 1
+                self._mark_cancel_watch_order(
+                    cancel_watch_store=cancel_watch_store,
+                    order_id=order_id,
+                    order_code=order_code,
+                )
                 self._sync_existing_order_payment_if_changed(
                     order=order,
                     order_id=order_id,
                     order_code=order_code,
                     cfg=cfg,
                     payment_fingerprint_store=payment_fingerprint_store,
+                    payment_error_store=payment_error_store,
+                    summary=summary,
+                )
+                self._sync_existing_order_products_if_changed(
+                    order=order,
+                    order_id=order_id,
+                    order_code=order_code,
+                    cfg=cfg,
+                    color_alias=color_alias,
+                    content_fingerprint_store=content_fingerprint_store,
+                    content_error_store=content_error_store,
                     summary=summary,
                 )
                 if manual_force_retry_failed:
@@ -290,7 +436,6 @@ class PancakeToThaiDuongSyncService:
                         summary=summary,
                     )
                 continue
-            order_fingerprint = self._order_fingerprint(order, cfg)
             suppress_repeated_error_notify = False
             known_failed = failed_store.get(order_id)
             if isinstance(known_failed, dict) and not manual_force_retry_failed:
@@ -314,6 +459,17 @@ class PancakeToThaiDuongSyncService:
                         order_code=order_code,
                         cfg=cfg,
                         payment_fingerprint_store=payment_fingerprint_store,
+                        payment_error_store=payment_error_store,
+                        summary=summary,
+                    )
+                    self._sync_existing_order_products_if_changed(
+                        order=order,
+                        order_id=order_id,
+                        order_code=order_code,
+                        cfg=cfg,
+                        color_alias=color_alias,
+                        content_fingerprint_store=content_fingerprint_store,
+                        content_error_store=content_error_store,
                         summary=summary,
                     )
                     if manual_force_retry_failed:
@@ -324,6 +480,11 @@ class PancakeToThaiDuongSyncService:
                             cfg=cfg,
                             summary=summary,
                         )
+                    self._mark_cancel_watch_order(
+                        cancel_watch_store=cancel_watch_store,
+                        order_id=order_id,
+                        order_code=order_code,
+                    )
                     local_processed_ids.add(order_id)
                     processed_store[order_id] = now_utc_iso()
                     failed_store.pop(order_id, None)
@@ -462,9 +623,52 @@ class PancakeToThaiDuongSyncService:
             )
             summary["created"] += 1
             summary["created_order_ids"].append(order_id)
+            order_uid_paths = list(dict.fromkeys(
+                self._resolve_print_note_sync_cfg(cfg).get("order_uid_paths", [])
+                + self._resolve_sale_status_sync_cfg(cfg).get("order_uid_paths", [])
+            ))
+            td_order_uid = self._extract_first_value(create_result, order_uid_paths)
+            if not td_order_uid:
+                # Some Thai Duong create responses return only the UUID. The
+                # order UID is available immediately through the reference lookup.
+                try:
+                    linked_rows = self._lookup_thai_duong_orders_with_retry(
+                        order_id=order_id,
+                        order_code=order_code,
+                        cfg=cfg,
+                        reference_candidates=[order_code, order_id],
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self.logger.debug(
+                        "Khong lay duoc orderUID sau khi tao don %s: %s",
+                        order_code or order_id,
+                        exc,
+                    )
+                    linked_rows = []
+                for linked_row in linked_rows:
+                    if not isinstance(linked_row, dict):
+                        continue
+                    td_order_uid = self._extract_first_value(linked_row, order_uid_paths)
+                    if td_order_uid:
+                        break
+            td_order_link = self._build_thai_duong_order_link(cfg, str(td_order_uid or "").strip())
+            if td_order_link:
+                summary["created_order_links"].append(td_order_link)
+            self._mark_cancel_watch_order(
+                cancel_watch_store=cancel_watch_store,
+                order_id=order_id,
+                order_code=order_code,
+            )
             local_processed_ids.add(order_id)
             processed_store[order_id] = now_utc_iso()
             payment_fingerprint_store[order_id] = self._payment_fingerprint(payment)
+            content_cfg = self._resolve_order_content_sync_cfg(cfg)
+            content_items = [
+                self._build_payload_item(item, content_cfg["item_payload_keys"])
+                for item in mapped_items
+            ]
+            content_fingerprint_store[order_id] = self._products_fingerprint(content_items)
+            content_error_store.pop(order_id, None)
             failed_store.pop(order_id, None)
             summary["processed_order_ids"].append(order_id)
 
@@ -479,6 +683,32 @@ class PancakeToThaiDuongSyncService:
             for order_id in pruned.keys()
             if str(payment_fingerprint_store.get(order_id) or "").strip()
         }
+        state["processed_order_payment_errors"] = {
+            order_id: str(payment_error_store.get(order_id) or "")
+            for order_id in pruned.keys()
+            if str(payment_error_store.get(order_id) or "").strip()
+        }
+        state["processed_order_content_fingerprints"] = {
+            order_id: str(content_fingerprint_store.get(order_id) or "")
+            for order_id in pruned.keys()
+            if str(content_fingerprint_store.get(order_id) or "").strip()
+        }
+        state["processed_order_content_errors"] = {
+            order_id: str(content_error_store.get(order_id) or "")
+            for order_id in pruned.keys()
+            if str(content_error_store.get(order_id) or "").strip()
+        }
+        # Status repair is intentionally limited to the cancellation branch.
+        # Clear the legacy store so old active-order errors cannot resurface.
+        state["processed_order_dropo_status_errors"] = {}
+        state["processed_order_cancel_errors"] = self._prune_failed_orders(
+            cancel_error_store,
+            retention_days=state_retention_days,
+        )
+        # This is a notification ledger, not a retry cooldown: once an
+        # auto-confirm error is reported for an order, do not report it again.
+        state["pancake_auto_confirm_errors"] = auto_confirm_error_store
+        state["cancel_watch_order_ids"] = cancel_watch_store
         state["failed_order_ids"] = self._prune_failed_orders(failed_store, retention_days=state_retention_days)
         state["cursor_ts"] = max(cursor_ts, max_seen_ts)
         if auth_error_blocked:
@@ -493,9 +723,20 @@ class PancakeToThaiDuongSyncService:
         notify_on_created = bool(notify_cfg.get("notify_on_created", True))
         notify_on_error = bool(notify_cfg.get("notify_on_error", True))
         notify_on_empty_poll = bool(notify_cfg.get("notify_on_empty_poll", False))
+        sync_error_fields = (
+            "failed",
+            "print_note_failed",
+            "sale_status_failed",
+            "payment_failed",
+            "products_failed",
+            "pancake_auto_confirm_failed",
+        )
+        has_sync_errors = any(self._to_int(summary.get(field)) > 0 for field in sync_error_fields)
+        if has_sync_errors:
+            summary["ok"] = False
         summary["notify"] = bool(
             (summary["created"] > 0 and notify_on_created)
-            or (summary["failed"] > 0 and notify_on_error)
+            or (has_sync_errors and notify_on_error)
             or (
                 summary["created"] <= 0
                 and summary["failed"] <= 0
@@ -571,11 +812,21 @@ class PancakeToThaiDuongSyncService:
                 f"Ghi chú in lỗi: {self._to_int(report.get('print_note_failed')):,}",
                 f"Sale xác nhận đã cập nhật: {self._to_int(report.get('sale_status_synced')):,}",
                 f"Sale xác nhận lỗi: {self._to_int(report.get('sale_status_failed')):,}",
+                f"Dropo đã sửa trạng thái: {self._to_int(report.get('dropo_status_synced')):,}",
+                f"Dropo sửa trạng thái lỗi: {self._to_int(report.get('dropo_status_failed')):,}",
                 f"Thanh toán đã cập nhật: {self._to_int(report.get('payment_synced')):,}",
                 f"Thanh toán bỏ qua: {self._to_int(report.get('payment_skipped')):,}",
                 f"Thanh toán lỗi: {self._to_int(report.get('payment_failed')):,}",
+                f"Sản phẩm đã cập nhật: {self._to_int(report.get('products_synced')):,}",
+                f"Sản phẩm bỏ qua: {self._to_int(report.get('products_skipped')):,}",
+                f"Sản phẩm lỗi: {self._to_int(report.get('products_failed')):,}",
                 f"Pancake tự xác nhận: {self._to_int(report.get('pancake_auto_confirmed')):,}",
                 f"Pancake tự xác nhận lỗi: {self._to_int(report.get('pancake_auto_confirm_failed')):,}",
+                f"Pancake huỷ đã xử lý: {self._to_int(report.get('pancake_cancelled_processed')):,}",
+                f"Thái Dương huỷ đã cập nhật: {self._to_int(report.get('cancel_status_synced')):,}",
+                f"Thái Dương huỷ bỏ qua: {self._to_int(report.get('cancel_status_skipped')):,}",
+                f"Thái Dương huỷ không tìm thấy: {self._to_int(report.get('cancel_status_not_found')):,}",
+                f"Thái Dương huỷ lỗi: {self._to_int(report.get('cancel_status_failed')):,}",
                 f"Trùng local: {self._to_int(report.get('skipped_local_duplicate')):,}",
                 f"Trùng remote: {self._to_int(report.get('skipped_remote_duplicate')):,}",
                 f"Không map được: {self._to_int(report.get('skipped_unmapped')):,}",
@@ -583,6 +834,12 @@ class PancakeToThaiDuongSyncService:
                 f"Run: {report.get('run_path', '')}",
             ]
         )
+        order_links = report.get("created_order_links", [])
+        if isinstance(order_links, list) and order_links:
+            lines.append("")
+            lines.append("Link đơn Thái Dương:")
+            for link in order_links[:20]:
+                lines.append(f"- {self._short_text(str(link), limit=500)}")
         errors = report.get("errors", [])
         if isinstance(errors, list) and errors:
             lines.append("")
@@ -597,12 +854,33 @@ class PancakeToThaiDuongSyncService:
                 lines.append(f"- ... và {len(errors) - max_lines} lỗi khác")
         return "\n".join(lines)
 
+    def _build_thai_duong_order_link(self, cfg: dict[str, Any], order_uid: str) -> str:
+        normalized_uid = str(order_uid or "").strip()
+        if not normalized_uid:
+            return ""
+        td_cfg = cfg.get("thai_duong", {}) if isinstance(cfg.get("thai_duong"), dict) else {}
+        template = str(
+            td_cfg.get(
+                "order_web_url_template",
+                "https://tdffm.com/orders/list?orderUID={order_uid}",
+            )
+            or ""
+        ).strip()
+        if not template:
+            return ""
+        try:
+            return template.format(order_uid=quote(normalized_uid, safe=""))
+        except (KeyError, ValueError):
+            self.logger.warning("Thai Duong order web URL template không hợp lệ: %s", template)
+            return ""
+
     def _auto_confirm_pancake_orders(
         self,
         *,
         orders: list[dict[str, Any]],
         cfg: dict[str, Any],
         summary: dict[str, Any],
+        error_store: dict[str, Any],
     ) -> None:
         pancake_cfg = cfg.get("pancake", {}) if isinstance(cfg.get("pancake"), dict) else {}
         auto_cfg = pancake_cfg.get("auto_confirm_after_stock", {})
@@ -623,13 +901,20 @@ class PancakeToThaiDuongSyncService:
                 continue
             order_id = self._extract_order_id(order, cfg)
             order_code = self._extract_order_code(order, cfg) or order_id
+            error_key = self._normalize_reference(order_id or order_code)
             if not order_id:
-                summary["pancake_auto_confirm_failed"] = self._to_int(
-                    summary.get("pancake_auto_confirm_failed")
-                ) + 1
-                summary["errors"].append(
-                    f"Pancake tự chuyển Đã xác nhận lỗi cho đơn {order_code}: thiếu order_id."
-                )
+                error_text = f"Pancake tự chuyển Đã xác nhận lỗi cho đơn {order_code}: thiếu order_id."
+                if error_key and error_key in error_store:
+                    summary["skipped_repeated_error"] = self._to_int(
+                        summary.get("skipped_repeated_error")
+                    ) + 1
+                else:
+                    summary["pancake_auto_confirm_failed"] = self._to_int(
+                        summary.get("pancake_auto_confirm_failed")
+                    ) + 1
+                    summary["errors"].append(error_text)
+                    if error_key:
+                        error_store[error_key] = {"at": now_utc_iso(), "error": error_text}
                 continue
             try:
                 self.pancake.update_order_status(
@@ -642,13 +927,21 @@ class PancakeToThaiDuongSyncService:
                 summary["pancake_auto_confirmed"] = self._to_int(
                     summary.get("pancake_auto_confirmed")
                 ) + 1
+                # Keep the marker permanently. A later failure for this order
+                # must not create another Telegram notification.
             except Exception as exc:  # noqa: BLE001
+                error_text = f"Pancake tự chuyển Đã xác nhận lỗi cho đơn {order_code}: {exc}"
+                if error_key and error_key in error_store:
+                    summary["skipped_repeated_error"] = self._to_int(
+                        summary.get("skipped_repeated_error")
+                    ) + 1
+                    continue
                 summary["pancake_auto_confirm_failed"] = self._to_int(
                     summary.get("pancake_auto_confirm_failed")
                 ) + 1
-                summary["errors"].append(
-                    f"Pancake tự chuyển Đã xác nhận lỗi cho đơn {order_code}: {exc}"
-                )
+                summary["errors"].append(error_text)
+                if error_key:
+                    error_store[error_key] = {"at": now_utc_iso(), "error": error_text}
 
     def _sync_existing_order_metadata_manual(
         self,
@@ -713,6 +1006,7 @@ class PancakeToThaiDuongSyncService:
         order_code: str,
         cfg: dict[str, Any],
         payment_fingerprint_store: dict[str, Any],
+        payment_error_store: dict[str, Any],
         summary: dict[str, Any],
     ) -> None:
         payment_cfg = self._resolve_payment_sync_cfg(cfg)
@@ -733,31 +1027,223 @@ class PancakeToThaiDuongSyncService:
             reference_candidates=[order_code, order_id],
         )
         if not rows:
-            summary["payment_failed"] = self._to_int(summary.get("payment_failed")) + 1
-            summary["errors"].append(
-                f"Không tìm thấy đơn Thái Dương để cập nhật thanh toán cho {order_code or order_id}."
+            self._record_payment_sync_error(
+                order_id=order_id,
+                error=f"Không tìm thấy đơn Thái Dương để cập nhật thanh toán cho {order_code or order_id}.",
+                payment_error_store=payment_error_store,
+                summary=summary,
             )
             return
 
         first_row = rows[0] if isinstance(rows[0], dict) else {}
         if not isinstance(first_row, dict) or not first_row:
-            summary["payment_failed"] = self._to_int(summary.get("payment_failed")) + 1
-            summary["errors"].append(
-                f"Dữ liệu đơn Thái Dương không hợp lệ khi cập nhật thanh toán cho {order_code or order_id}."
+            self._record_payment_sync_error(
+                order_id=order_id,
+                error=f"Dữ liệu đơn Thái Dương không hợp lệ khi cập nhật thanh toán cho {order_code or order_id}.",
+                payment_error_store=payment_error_store,
+                summary=summary,
             )
+            return
+
+        if self._is_remote_order_locked_for_edit(first_row, cfg):
+            summary["payment_skipped"] = self._to_int(summary.get("payment_skipped")) + 1
             return
 
         payload = self._build_payment_update_payload(payment=payment, cfg=cfg, payment_cfg=payment_cfg)
         if not payload:
-            summary["payment_failed"] = self._to_int(summary.get("payment_failed")) + 1
-            summary["errors"].append(
-                f"Thiếu mapping field thanh toán để cập nhật Thái Dương cho {order_code or order_id}."
+            self._record_payment_sync_error(
+                order_id=order_id,
+                error=f"Thiếu mapping field thanh toán để cập nhật Thái Dương cho {order_code or order_id}.",
+                payment_error_store=payment_error_store,
+                summary=summary,
             )
             return
 
         if self._remote_payment_matches(first_row, payload):
             payment_fingerprint_store[order_id] = fingerprint
+            payment_error_store.pop(order_id, None)
             summary["payment_skipped"] = self._to_int(summary.get("payment_skipped")) + 1
+            return
+
+        if bool(payment_cfg.get("include_products", False)):
+            products = self._extract_values(first_row, ["products"])
+            if products and all(isinstance(item, dict) for item in products):
+                self._set_path(payload, "products", products)
+            else:
+                self._record_payment_sync_error(
+                    order_id=order_id,
+                    error=f"Không lấy được products của đơn Thái Dương để cập nhật thanh toán cho {order_code or order_id}.",
+                    payment_error_store=payment_error_store,
+                    summary=summary,
+                )
+                return
+
+        create_result_like = {
+            **first_row,
+            "data": dict(first_row),
+            "result": dict(first_row),
+        }
+        td_order_id = self._extract_thai_duong_order_id(
+            create_result=create_result_like,
+            order_id=order_id,
+            order_code=order_code,
+            cfg=cfg,
+            sale_cfg=self._resolve_sale_status_sync_cfg(cfg),
+        )
+        if not td_order_id:
+            self._record_payment_sync_error(
+                order_id=order_id,
+                error=f"Không lấy được ID đơn Thái Dương để cập nhật thanh toán cho {order_code or order_id}.",
+                payment_error_store=payment_error_store,
+                summary=summary,
+            )
+            return
+
+        endpoint_cfg = payment_cfg.get("update_endpoint")
+        if not isinstance(endpoint_cfg, dict):
+            endpoint_cfg = {}
+        try:
+            self.thai_duong.update_order_fields_for_sync(
+                order_id=td_order_id,
+                payload=payload,
+                endpoint_cfg=endpoint_cfg,
+            )
+            payment_fingerprint_store[order_id] = fingerprint
+            payment_error_store.pop(order_id, None)
+            summary["payment_synced"] = self._to_int(summary.get("payment_synced")) + 1
+        except Exception as exc:  # noqa: BLE001
+            self._record_payment_sync_error(
+                order_id=order_id,
+                error=f"Cập nhật thanh toán Thái Dương lỗi cho đơn {order_code or order_id}: {exc}",
+                payment_error_store=payment_error_store,
+                summary=summary,
+            )
+
+    def _record_payment_sync_error(
+        self,
+        *,
+        order_id: str,
+        error: str,
+        payment_error_store: dict[str, Any],
+        summary: dict[str, Any],
+    ) -> None:
+        fingerprint = self._hash_text(error)
+        if fingerprint and str(payment_error_store.get(order_id) or "") == fingerprint:
+            summary["skipped_repeated_error"] = self._to_int(summary.get("skipped_repeated_error")) + 1
+            return
+        payment_error_store[order_id] = fingerprint
+        summary["payment_failed"] = self._to_int(summary.get("payment_failed")) + 1
+        summary["errors"].append(error)
+
+    def _sync_existing_order_products_if_changed(
+        self,
+        *,
+        order: dict[str, Any],
+        order_id: str,
+        order_code: str,
+        cfg: dict[str, Any],
+        color_alias: dict[str, str],
+        content_fingerprint_store: dict[str, Any],
+        content_error_store: dict[str, Any],
+        summary: dict[str, Any],
+    ) -> None:
+        content_cfg = self._resolve_order_content_sync_cfg(cfg)
+        if not content_cfg.get("enabled"):
+            return
+
+        mapped_items: list[dict[str, Any]] = []
+        map_error: Exception | None = None
+        try:
+            mapped_items = self._map_order_items(order, cfg, color_alias)
+        except Exception as exc:  # noqa: BLE001
+            map_error = exc
+            if self._is_sku_not_found_map_error(exc):
+                self._invalidate_product_cache()
+                try:
+                    mapped_items = self._map_order_items(order, cfg, color_alias)
+                    map_error = None
+                except Exception as retry_exc:  # noqa: BLE001
+                    map_error = retry_exc
+        if map_error is not None:
+            self._record_product_sync_error(
+                order_id=order_id,
+                error=f"Map sản phẩm để cập nhật lỗi cho đơn {order_code or order_id}: {map_error}",
+                content_error_store=content_error_store,
+                summary=summary,
+            )
+            return
+        if not mapped_items:
+            self._record_product_sync_error(
+                order_id=order_id,
+                error=f"Không map được sản phẩm để cập nhật cho đơn {order_code or order_id}.",
+                content_error_store=content_error_store,
+                summary=summary,
+            )
+            return
+
+        desired_products = [
+            self._build_payload_item(item, content_cfg["item_payload_keys"])
+            for item in mapped_items
+        ]
+        desired_products = [
+            item for item in desired_products if isinstance(item, dict) and item
+        ]
+        if not desired_products:
+            self._record_product_sync_error(
+                order_id=order_id,
+                error=f"Không tạo được danh sách sản phẩm để cập nhật cho đơn {order_code or order_id}.",
+                content_error_store=content_error_store,
+                summary=summary,
+            )
+            return
+
+        fingerprint = self._products_fingerprint(desired_products)
+        previous_fingerprint = str(content_fingerprint_store.get(order_id) or "").strip()
+        if previous_fingerprint and previous_fingerprint == fingerprint:
+            summary["products_skipped"] = self._to_int(summary.get("products_skipped")) + 1
+            return
+
+        rows = self._lookup_thai_duong_orders_with_retry(
+            order_id=order_id,
+            order_code=order_code,
+            cfg=cfg,
+            reference_candidates=[order_code, order_id],
+        )
+        if not rows:
+            self._record_product_sync_error(
+                order_id=order_id,
+                error=f"Không tìm thấy đơn Thái Dương để cập nhật sản phẩm cho {order_code or order_id}.",
+                content_error_store=content_error_store,
+                summary=summary,
+            )
+            return
+
+        first_row = rows[0] if isinstance(rows[0], dict) else {}
+        if not first_row:
+            self._record_product_sync_error(
+                order_id=order_id,
+                error=f"Dữ liệu đơn Thái Dương không hợp lệ khi cập nhật sản phẩm cho {order_code or order_id}.",
+                content_error_store=content_error_store,
+                summary=summary,
+            )
+            return
+
+        if self._is_remote_order_locked_for_edit(first_row, cfg):
+            summary["products_skipped"] = self._to_int(summary.get("products_skipped")) + 1
+            return
+
+        remote_products = self._extract_values(
+            first_row,
+            [content_cfg["remote_products_path"]],
+        )
+        if self._remote_products_match(
+            remote_products,
+            desired_products,
+            item_payload_keys=content_cfg["item_payload_keys"],
+        ):
+            content_fingerprint_store[order_id] = fingerprint
+            content_error_store.pop(order_id, None)
+            summary["products_skipped"] = self._to_int(summary.get("products_skipped")) + 1
             return
 
         create_result_like = {
@@ -773,28 +1259,131 @@ class PancakeToThaiDuongSyncService:
             sale_cfg=self._resolve_sale_status_sync_cfg(cfg),
         )
         if not td_order_id:
-            summary["payment_failed"] = self._to_int(summary.get("payment_failed")) + 1
-            summary["errors"].append(
-                f"Không lấy được ID đơn Thái Dương để cập nhật thanh toán cho {order_code or order_id}."
+            self._record_product_sync_error(
+                order_id=order_id,
+                error=f"Không lấy được ID đơn Thái Dương để cập nhật sản phẩm cho {order_code or order_id}.",
+                content_error_store=content_error_store,
+                summary=summary,
             )
             return
 
-        endpoint_cfg = payment_cfg.get("update_endpoint")
-        if not isinstance(endpoint_cfg, dict):
-            endpoint_cfg = {}
+        payload: dict[str, Any] = {}
+        self._set_path(payload, content_cfg["products_path"], desired_products)
         try:
             self.thai_duong.update_order_fields_for_sync(
                 order_id=td_order_id,
                 payload=payload,
-                endpoint_cfg=endpoint_cfg,
+                endpoint_cfg=content_cfg["update_endpoint"],
             )
-            payment_fingerprint_store[order_id] = fingerprint
-            summary["payment_synced"] = self._to_int(summary.get("payment_synced")) + 1
+            content_fingerprint_store[order_id] = fingerprint
+            content_error_store.pop(order_id, None)
+            summary["products_synced"] = self._to_int(summary.get("products_synced")) + 1
         except Exception as exc:  # noqa: BLE001
-            summary["payment_failed"] = self._to_int(summary.get("payment_failed")) + 1
-            summary["errors"].append(
-                f"Cập nhật thanh toán Thái Dương lỗi cho đơn {order_code or order_id}: {exc}"
+            self._record_product_sync_error(
+                order_id=order_id,
+                error=f"Cập nhật sản phẩm Thái Dương lỗi cho đơn {order_code or order_id}: {exc}",
+                content_error_store=content_error_store,
+                summary=summary,
             )
+
+    def _record_product_sync_error(
+        self,
+        *,
+        order_id: str,
+        error: str,
+        content_error_store: dict[str, Any],
+        summary: dict[str, Any],
+    ) -> None:
+        fingerprint = self._hash_text(error)
+        # Keep a single unresolved product-sync alert per order. Transient
+        # network errors and permanent permission errors can alternate text,
+        # but they represent the same unresolved operation and must not spam.
+        if str(content_error_store.get(order_id) or ""):
+            summary["skipped_repeated_error"] = self._to_int(summary.get("skipped_repeated_error")) + 1
+            return
+        content_error_store[order_id] = fingerprint
+        summary["products_failed"] = self._to_int(summary.get("products_failed")) + 1
+        summary["errors"].append(error)
+
+    def _resolve_order_content_sync_cfg(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        td_cfg = cfg.get("thai_duong", {}) if isinstance(cfg.get("thai_duong"), dict) else {}
+        raw = td_cfg.get("order_content_sync", {})
+        if not isinstance(raw, dict):
+            raw = {}
+        endpoint = raw.get("update_endpoint", {})
+        if not isinstance(endpoint, dict):
+            endpoint = {}
+        item_payload_keys = raw.get("item_payload_keys")
+        if not isinstance(item_payload_keys, dict):
+            item_payload_keys = td_cfg.get("item_payload_keys", {})
+        if not isinstance(item_payload_keys, dict):
+            item_payload_keys = {}
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "products_path": str(
+                raw.get("products_path")
+                or (td_cfg.get("payload_fields", {}) or {}).get("items_path")
+                or "products"
+            ).strip() or "products",
+            "remote_products_path": str(raw.get("remote_products_path") or "products").strip() or "products",
+            "item_payload_keys": dict(item_payload_keys),
+            "update_endpoint": {
+                "base_url_env": str(endpoint.get("base_url_env", "THAI_DUONG_API_BASE_URL")).strip()
+                or "THAI_DUONG_API_BASE_URL",
+                "method": str(endpoint.get("method", "PUT")).strip().upper() or "PUT",
+                "path": str(endpoint.get("path", "/api/v1/orders/{order_id}")).strip()
+                or "/api/v1/orders/{order_id}",
+                "use_session_login": bool(endpoint.get("use_session_login", True)),
+                "login_path": str(endpoint.get("login_path", "/api/v1/auth/login")).strip()
+                or "/api/v1/auth/login",
+            },
+        }
+
+    def _products_fingerprint(self, products: list[dict[str, Any]]) -> str:
+        canonical: list[dict[str, Any]] = []
+        for product in products:
+            if not isinstance(product, dict):
+                continue
+            canonical.append({str(key): product[key] for key in sorted(product)})
+        canonical.sort(key=lambda item: json.dumps(item, ensure_ascii=False, sort_keys=True))
+        return self._hash_text(json.dumps(canonical, ensure_ascii=False, sort_keys=True))
+
+    def _remote_products_match(
+        self,
+        remote_products: list[Any],
+        desired_products: list[dict[str, Any]],
+        *,
+        item_payload_keys: dict[str, Any],
+    ) -> bool:
+        if len(remote_products) != len(desired_products):
+            return False
+
+        sku_key = str(item_payload_keys.get("sku", "sku") or "sku").strip() or "sku"
+        quantity_key = str(item_payload_keys.get("quantity", "quantity") or "quantity").strip() or "quantity"
+
+        def canonical(product: Any) -> dict[str, Any] | None:
+            if not isinstance(product, dict):
+                return None
+            result: dict[str, Any] = {}
+            for key in (sku_key, quantity_key):
+                if key not in product:
+                    return None
+                value = product.get(key)
+                if key == sku_key:
+                    result[key] = self._normalize_sku(value)
+                elif key == quantity_key:
+                    result[key] = self._to_int(value, fallback=-1)
+                else:
+                    result[key] = value
+            return result
+
+        remote = [canonical(item) for item in remote_products]
+        desired = [canonical(item) for item in desired_products]
+        if any(item is None for item in remote + desired):
+            return False
+        remote_json = sorted(json.dumps(item, ensure_ascii=False, sort_keys=True) for item in remote if item)
+        desired_json = sorted(json.dumps(item, ensure_ascii=False, sort_keys=True) for item in desired if item)
+        return remote_json == desired_json
 
     def _resolve_payment_sync_cfg(self, cfg: dict[str, Any]) -> dict[str, Any]:
         td_cfg = cfg.get("thai_duong", {}) if isinstance(cfg.get("thai_duong"), dict) else {}
@@ -806,6 +1395,7 @@ class PancakeToThaiDuongSyncService:
             endpoint = {}
         return {
             "enabled": bool(raw.get("enabled", True)),
+            "include_products": bool(raw.get("include_products", False)),
             "update_endpoint": {
                 "base_url_env": str(endpoint.get("base_url_env", "THAI_DUONG_API_BASE_URL")).strip()
                 or "THAI_DUONG_API_BASE_URL",
@@ -865,6 +1455,220 @@ class PancakeToThaiDuongSyncService:
         }
         return self._hash_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
+    def _is_remote_order_locked_for_edit(self, remote_row: dict[str, Any], cfg: dict[str, Any]) -> bool:
+        td_cfg = cfg.get("thai_duong", {}) if isinstance(cfg.get("thai_duong"), dict) else {}
+        configured = self._as_list(td_cfg.get("locked_edit_statuses"))
+        locked_statuses = {
+            str(value or "").strip().upper()
+            for value in (configured or ["SALE_CONFIRM", "REJECT", "CANCEL", "CANCELED", "CANCELLED"])
+            if str(value or "").strip()
+        }
+        status = str(self._extract_first_value(remote_row, ["orderStatus", "status"]) or "").strip().upper()
+        return bool(status and status in locked_statuses)
+
+    def _is_pancake_cancelled(self, order: dict[str, Any], cfg: dict[str, Any]) -> bool:
+        cancel_cfg = self._resolve_cancel_status_sync_cfg(cfg)
+        if not cancel_cfg["enabled"]:
+            return False
+        status = self._to_int(
+            self._extract_first_value(order, cancel_cfg["pancake_status_paths"]),
+            fallback=-1,
+        )
+        return status in cancel_cfg["pancake_cancelled_statuses"]
+
+    @staticmethod
+    def _mark_cancel_watch_order(
+        *,
+        cancel_watch_store: dict[str, Any],
+        order_id: str,
+        order_code: str,
+    ) -> None:
+        normalized_order_id = str(order_id or "").strip()
+        if not normalized_order_id:
+            return
+        current = cancel_watch_store.get(normalized_order_id)
+        if isinstance(current, dict):
+            if str(order_code or "").strip():
+                current["order_code"] = str(order_code).strip()
+            return
+        cancel_watch_store[normalized_order_id] = {
+            "order_code": str(order_code or "").strip(),
+            "added_at": now_utc_iso(),
+        }
+
+    def _collect_cancel_watch_orders(
+        self,
+        *,
+        state: dict[str, Any],
+        cfg: dict[str, Any],
+        excluded_order_ids: set[str],
+        summary: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        cancel_cfg = self._resolve_cancel_status_sync_cfg(cfg)
+        if not cancel_cfg["enabled"] or not cancel_cfg["watch_enabled"]:
+            return []
+        watch_store = state.get("cancel_watch_order_ids", {})
+        if not isinstance(watch_store, dict) or not watch_store:
+            return []
+
+        order_ids = sorted(
+            str(order_id).strip()
+            for order_id in watch_store.keys()
+            if str(order_id).strip() and str(order_id).strip() not in excluded_order_ids
+        )
+        if not order_ids:
+            return []
+        batch_size = max(1, self._to_int(cancel_cfg.get("watch_batch_size"), fallback=25))
+        cursor = self._to_int(state.get("cancel_watch_cursor"), fallback=0) % len(order_ids)
+        selected_ids = [order_ids[(cursor + offset) % len(order_ids)] for offset in range(min(batch_size, len(order_ids)))]
+        state["cancel_watch_cursor"] = (cursor + len(selected_ids)) % len(order_ids)
+
+        detected: list[dict[str, Any]] = []
+        detail_endpoint = cancel_cfg["detail_endpoint"]
+        for order_id in selected_ids:
+            summary["cancel_watch_checked"] += 1
+            try:
+                order = self.pancake.get_order_detail(
+                    order_id,
+                    path_template=detail_endpoint,
+                )
+            except Exception as exc:  # noqa: BLE001
+                summary["cancel_watch_failed"] += 1
+                self.logger.warning("Kiem tra trang thai huy Pancake loi cho order_id=%s: %s", order_id, exc)
+                continue
+            if not isinstance(order, dict) or not self._is_pancake_cancelled(order, cfg):
+                continue
+            if not self._extract_order_id(order, cfg):
+                order = dict(order)
+                order["id"] = order_id
+            detected.append(order)
+            summary["cancel_watch_detected"] += 1
+        return detected
+
+    def _sync_cancelled_order_to_thai_duong(
+        self,
+        *,
+        order_id: str,
+        order_code: str,
+        cfg: dict[str, Any],
+        summary: dict[str, Any],
+    ) -> str:
+        cancel_cfg = self._resolve_cancel_status_sync_cfg(cfg)
+        rows = self._lookup_thai_duong_orders_with_retry(
+            order_id=order_id,
+            order_code=order_code,
+            cfg=cfg,
+            reference_candidates=[order_id, order_code],
+            raise_last_error=True,
+        )
+        td_cfg = cfg.get("thai_duong", {}) if isinstance(cfg.get("thai_duong"), dict) else {}
+        reference_paths = self._as_list(td_cfg.get("order_reference_paths"))
+        if not reference_paths:
+            reference_paths = ["orderUID", "pancakeOrderId", "referenceCode", "reference", "note"]
+        allow_order_code_match = bool(td_cfg.get("allow_order_code_remote_duplicate_match", False))
+        matched_rows = [
+            row
+            for row in rows
+            if self._remote_row_matches_order_identity(
+                row=row,
+                reference_paths=reference_paths,
+                order_id=order_id,
+                order_code=order_code,
+                allow_order_code_match=allow_order_code_match,
+            )
+        ]
+        if not matched_rows:
+            summary["cancel_status_not_found"] += 1
+            return "not_found"
+
+        remote_row = matched_rows[0]
+        td_order_id = str(
+            self._extract_first_value(remote_row, cancel_cfg["order_id_paths"]) or ""
+        ).strip()
+        if not td_order_id:
+            raise RuntimeError(
+                f"Không lấy được ID đơn Thái Dương để đồng bộ huỷ cho đơn {order_code or order_id}."
+            )
+
+        current_status = str(
+            self._extract_first_value(remote_row, cancel_cfg["order_status_paths"]) or ""
+        ).strip().upper()
+        if current_status in cancel_cfg["already_cancelled_values"]:
+            summary["cancel_status_skipped"] += 1
+            return "already_cancelled"
+
+        endpoint_cfg = cancel_cfg["update_endpoint"]
+        status_field = cancel_cfg["order_status_field"]
+        intermediate_status = cancel_cfg["intermediate_status"]
+        cancelled_status = cancel_cfg["cancelled_status"]
+        if current_status != intermediate_status.upper():
+            self.thai_duong.update_order_status_for_sync(
+                order_id=td_order_id,
+                payload={status_field: intermediate_status},
+                endpoint_cfg=endpoint_cfg,
+            )
+        self.thai_duong.update_order_status_for_sync(
+            order_id=td_order_id,
+            payload={status_field: cancelled_status},
+            endpoint_cfg=endpoint_cfg,
+        )
+        summary["cancel_status_synced"] += 1
+        return "synced"
+
+    def _resolve_cancel_status_sync_cfg(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        pancake_cfg = cfg.get("pancake", {}) if isinstance(cfg.get("pancake"), dict) else {}
+        raw_pancake = pancake_cfg.get("cancel_status_sync", {})
+        if not isinstance(raw_pancake, dict):
+            raw_pancake = {}
+        td_cfg = cfg.get("thai_duong", {}) if isinstance(cfg.get("thai_duong"), dict) else {}
+        raw_td = td_cfg.get("cancel_status_sync", {})
+        if not isinstance(raw_td, dict):
+            raw_td = {}
+        endpoint = raw_td.get("update_endpoint")
+        if not isinstance(endpoint, dict):
+            endpoint = {}
+        cancelled_statuses = {
+            self._to_int(value, fallback=-1)
+            for value in self._as_list(raw_pancake.get("cancelled_statuses"))
+        }
+        cancelled_statuses.discard(-1)
+        if not cancelled_statuses:
+            cancelled_statuses = {6}
+        already_cancelled_values = {
+            str(value or "").strip().upper()
+            for value in self._as_list(raw_td.get("already_cancelled_values"))
+            if str(value or "").strip()
+        }
+        if not already_cancelled_values:
+            already_cancelled_values = {"CANCEL", "CANCELED", "CANCELLED"}
+        return {
+            "enabled": bool(raw_pancake.get("enabled", True)) and bool(raw_td.get("enabled", True)),
+            "watch_enabled": bool(raw_pancake.get("watch_enabled", True)),
+            "watch_batch_size": max(1, self._to_int(raw_pancake.get("watch_batch_size"), fallback=25)),
+            "pancake_status_paths": self._as_list(raw_pancake.get("status_paths")) or ["status"],
+            "pancake_cancelled_statuses": cancelled_statuses,
+            "detail_endpoint": str(raw_pancake.get("detail_endpoint", "/shops/{shop_id}/orders/{order_id}")).strip()
+            or "/shops/{shop_id}/orders/{order_id}",
+            "order_id_paths": self._as_list(raw_td.get("order_id_paths"))
+            or ["id", "data.id", "data.data.id", "data.order.id", "result.id"],
+            "order_status_paths": self._as_list(raw_td.get("order_status_paths"))
+            or ["orderStatus", "status", "data.orderStatus", "data.status"],
+            "order_status_field": str(raw_td.get("order_status_field", "orderStatus")).strip()
+            or "orderStatus",
+            "intermediate_status": str(raw_td.get("intermediate_status", "DRAFT")).strip() or "DRAFT",
+            "cancelled_status": str(raw_td.get("cancelled_status", "CANCEL")).strip() or "CANCEL",
+            "already_cancelled_values": already_cancelled_values,
+            "update_endpoint": {
+                "base_url_env": str(endpoint.get("base_url_env", "THAI_DUONG_API_BASE_URL")).strip()
+                or "THAI_DUONG_API_BASE_URL",
+                "method": str(endpoint.get("method", "PUT")).strip().upper() or "PUT",
+                "path": str(endpoint.get("path", "/api/v1/orders/update-status-order/{order_id}")).strip()
+                or "/api/v1/orders/update-status-order/{order_id}",
+                "use_session_login": bool(endpoint.get("use_session_login", True)),
+                "login_path": str(endpoint.get("login_path", "")).strip(),
+            },
+        }
+
     @staticmethod
     def _to_payment_compare_float(value: Any) -> float | None:
         if isinstance(value, bool):
@@ -892,6 +1696,42 @@ class PancakeToThaiDuongSyncService:
         dump_json(run_path, summary)
         summary["run_path"] = str(run_path)
         return summary
+
+    def _hydrate_pancake_order_for_sync(
+        self,
+        *,
+        order: dict[str, Any],
+        cfg: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Merge Pancake detail data before source/status and SKU decisions.
+
+        Pancake's list endpoint can omit Dropo source fields and variation
+        details. The detail endpoint is the authoritative payload for sync.
+        """
+        pancake_cfg = cfg.get("pancake", {}) if isinstance(cfg.get("pancake"), dict) else {}
+        detail_cfg = pancake_cfg.get("detail_fetch", {})
+        if isinstance(detail_cfg, dict) and not bool(detail_cfg.get("enabled", True)):
+            return order
+        getter = getattr(self.pancake, "get_order_detail", None)
+        if not callable(getter):
+            return order
+        order_id = self._extract_order_id(order, cfg)
+        if not order_id:
+            return order
+        try:
+            detail = getter(order_id)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning(
+                "Khong lay duoc chi tiet Pancake cho don %s, dung du lieu danh sach: %s",
+                order_id,
+                exc,
+            )
+            return order
+        if not isinstance(detail, dict):
+            return order
+        merged = copy.deepcopy(order)
+        merged.update(detail)
+        return merged
 
     def _extract_order_id(self, order: dict[str, Any], cfg: dict[str, Any]) -> str:
         pancake_cfg = cfg.get("pancake", {}) if isinstance(cfg.get("pancake"), dict) else {}
@@ -996,6 +1836,140 @@ class PancakeToThaiDuongSyncService:
                 return True
         return False
 
+    def _sync_dropo_status_to_thai_duong(
+        self,
+        *,
+        order_id: str,
+        order_code: str,
+        pancake_order: dict[str, Any] | None,
+        cfg: dict[str, Any],
+        summary: dict[str, Any],
+        create_result: dict[str, Any] | None = None,
+        status_error_store: dict[str, Any] | None = None,
+    ) -> None:
+        """Keep every web order in Thai Duong's manual-sale queue.
+
+        This is idempotent and repairs existing orders without recreating them.
+        Products are included when available because Thai Duong's full-order
+        update endpoint rejects a status-only PUT for some orders.
+        """
+        if not isinstance(pancake_order, dict):
+            return
+        sale_behavior = self._resolve_sale_behavior(pancake_order, cfg)
+        if not sale_behavior.get("is_dropo_landing"):
+            return
+
+        rows = self._lookup_thai_duong_orders_with_retry(
+            order_id=order_id,
+            order_code=order_code,
+            cfg=cfg,
+            reference_candidates=[order_code, order_id],
+        )
+        row = rows[0] if rows and isinstance(rows[0], dict) else {}
+        if not row:
+            if create_result:
+                td_order_id = self._extract_thai_duong_order_id(
+                    create_result=create_result,
+                    order_id=order_id,
+                    order_code=order_code,
+                    cfg=cfg,
+                    sale_cfg=self._resolve_sale_status_sync_cfg(cfg),
+                )
+                if not td_order_id:
+                    return
+                row = dict(create_result)
+                row["id"] = td_order_id
+            else:
+                return
+
+        td_order_id = str(
+            row.get("id")
+            or self._extract_thai_duong_order_id(
+                create_result=row,
+                order_id=order_id,
+                order_code=order_code,
+                cfg=cfg,
+                sale_cfg=self._resolve_sale_status_sync_cfg(cfg),
+            )
+            or ""
+        ).strip()
+        if not td_order_id:
+            summary["dropo_status_failed"] = self._to_int(summary.get("dropo_status_failed")) + 1
+            self.logger.warning(
+                "Không lấy được ID đơn Thái Dương để sửa trạng thái Dropo cho %s.",
+                order_code or order_id,
+            )
+            return
+
+        current_status = str(row.get("orderStatus") or "").strip().upper()
+        current_confirm = str(row.get("orderConfirmStatus") or "").strip().upper()
+        current_need_sale = row.get("isNeedSale") is True
+        try:
+            current_fee = int(float(row.get("configFee")))
+        except (TypeError, ValueError):
+            current_fee = 0
+        if current_status == "DRAFT" and current_confirm == "DRAFT" and current_need_sale and current_fee == 1:
+            if status_error_store is not None:
+                status_error_store.pop(order_id, None)
+            return
+
+        payload: dict[str, Any] = {
+            "orderStatus": "DRAFT",
+            "isNeedSale": True,
+            "configFee": 1,
+        }
+        raw_products = row.get("products") if isinstance(row.get("products"), list) else []
+        products = [
+            {
+                "sku": str(item.get("sku") or "").strip(),
+                "quantity": self._to_int(item.get("quantity"), fallback=0),
+            }
+            for item in raw_products
+            if isinstance(item, dict)
+            and str(item.get("sku") or "").strip()
+            and self._to_int(item.get("quantity"), fallback=0) > 0
+        ]
+        if products:
+            payload["orderConfirmStatus"] = "DRAFT"
+            payload["products"] = products
+
+        td_cfg = cfg.get("thai_duong", {}) if isinstance(cfg.get("thai_duong"), dict) else {}
+        endpoint_cfg = td_cfg.get("order_update_endpoint", {})
+        if not isinstance(endpoint_cfg, dict):
+            endpoint_cfg = {}
+        endpoint_cfg = {
+            "base_url_env": str(endpoint_cfg.get("base_url_env", "THAI_DUONG_API_BASE_URL")).strip()
+            or "THAI_DUONG_API_BASE_URL",
+            "method": str(endpoint_cfg.get("method", "PUT")).strip().upper() or "PUT",
+            "path": str(endpoint_cfg.get("path", "/api/v1/orders/{order_id}")).strip()
+            or "/api/v1/orders/{order_id}",
+            "use_session_login": bool(endpoint_cfg.get("use_session_login", True)),
+            "login_path": str(endpoint_cfg.get("login_path", "/api/v1/auth/login")).strip()
+            or "/api/v1/auth/login",
+        }
+        try:
+            if products:
+                updater = getattr(self.thai_duong, "update_order_fields_for_sync")
+            else:
+                updater = getattr(self.thai_duong, "update_order_status_for_sync")
+                endpoint_cfg = self._resolve_sale_status_sync_cfg(cfg)["update_endpoint"]
+            updater(order_id=td_order_id, payload=payload, endpoint_cfg=endpoint_cfg)
+            if status_error_store is not None:
+                status_error_store.pop(order_id, None)
+            summary["dropo_status_synced"] = self._to_int(summary.get("dropo_status_synced")) + 1
+        except Exception as exc:  # noqa: BLE001
+            if status_error_store is not None and str(status_error_store.get(order_id) or "").strip():
+                summary["skipped_repeated_error"] = self._to_int(summary.get("skipped_repeated_error")) + 1
+                return
+            if status_error_store is not None:
+                status_error_store[order_id] = "dropo_status_update_failed"
+            summary["dropo_status_failed"] = self._to_int(summary.get("dropo_status_failed")) + 1
+            self.logger.warning(
+                "Sửa trạng thái Dropo lỗi cho %s: %s",
+                order_code or order_id,
+                exc,
+            )
+
     def _sync_sale_status_to_thai_duong(
         self,
         *,
@@ -1082,14 +2056,26 @@ class PancakeToThaiDuongSyncService:
             "internal_note",
             "noteInternal",
         ]
+        source_paths = self._as_list(dropo_cfg.get("source_paths")) or [
+            "ads_source",
+            "adsSource",
+            "source",
+            "source_name",
+            "sourceName",
+            "order_source",
+            "orderSource",
+            "landing_url",
+            "source_url",
+            "url",
+        ]
         markers = [
             str(value).strip().casefold()
             for value in self._as_list(dropo_cfg.get("source_markers"))
             if str(value).strip()
-        ] or ["dropo landing"]
+        ] or ["dropo landing", "dropo", "jcdejc.com", "vayxath.com", "dropo.io"]
         note_text = " ".join(
             str(value).strip().casefold()
-            for value in self._extract_values(order, note_paths)
+            for value in self._extract_values(order, [*note_paths, *source_paths])
             if str(value).strip()
         )
         if not any(marker in note_text for marker in markers):
@@ -1347,6 +2333,7 @@ class PancakeToThaiDuongSyncService:
         order_code: str,
         cfg: dict[str, Any],
         reference_candidates: list[str] | None = None,
+        raise_last_error: bool = False,
     ) -> list[dict[str, Any]]:
         td_cfg = cfg.get("thai_duong", {}) if isinstance(cfg.get("thai_duong"), dict) else {}
         lookup_cfg = td_cfg.get("order_lookup_endpoint", {})
@@ -1368,6 +2355,7 @@ class PancakeToThaiDuongSyncService:
         reference_filter_field = str(td_cfg.get("reference_filter_field", "")).strip()
         extra_filters = self._lookup_filters(td_cfg)
         attempts, delays = self._resolve_post_create_lookup_retry_cfg(cfg)
+        last_error: Exception | None = None
         for attempt in range(attempts):
             for reference in references:
                 try:
@@ -1377,7 +2365,8 @@ class PancakeToThaiDuongSyncService:
                         reference_filter_field=reference_filter_field,
                         extra_filters=extra_filters,
                     )
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
                     continue
                 if rows:
                     return rows
@@ -1386,6 +2375,8 @@ class PancakeToThaiDuongSyncService:
             delay = delays[min(attempt, len(delays) - 1)] if delays else 0.0
             if delay > 0:
                 time.sleep(delay)
+        if raise_last_error and last_error is not None:
+            raise last_error
         return []
 
     def _resolve_post_create_lookup_retry_cfg(self, cfg: dict[str, Any]) -> tuple[int, list[float]]:
@@ -1436,13 +2427,21 @@ class PancakeToThaiDuongSyncService:
             return []
 
         td_index = self._load_product_index(cfg, color_alias)
+        thai_sku_catalog = self._load_thai_sku_catalog(cfg)
         code_paths = self._as_list(pancake_cfg.get("item_code_paths"))
         color_paths = self._as_list(pancake_cfg.get("item_color_paths"))
         qty_paths = self._as_list(pancake_cfg.get("item_quantity_paths"))
         price_paths = self._as_list(pancake_cfg.get("item_price_paths"))
         name_paths = self._as_list(pancake_cfg.get("item_name_paths"))
         if not code_paths:
-            code_paths = ["variation_info.sku", "variation_info.code", "sku", "code"]
+                code_paths = [
+                    "variation_info.sku",
+                    "variation_info.code",
+                    "variation_info.display_id",
+                    "variation_info.product_display_id",
+                    "sku",
+                    "code",
+                ]
         if not color_paths:
             color_paths = ["variation_info.color", "color", "variant.color"]
         if not qty_paths:
@@ -1454,8 +2453,31 @@ class PancakeToThaiDuongSyncService:
 
         mapped_items: list[dict[str, Any]] = []
         for item in items:
-            code_raw = str(self._extract_first_value(item, code_paths) or "").strip()
+            code_values = [
+                str(value).strip()
+                for value in self._extract_values(item, code_paths)
+                if str(value or "").strip()
+            ]
+            code_raw = code_values[0] if code_values else ""
+            selection_sku = code_raw
+            # Product IDs identify the base item, while the variation custom ID
+            # often carries the requested size/style (for example JCA146-M).
+            for candidate_code in code_values[1:]:
+                if self._extract_size_key(candidate_code):
+                    selection_sku = candidate_code
+                    break
             color_raw = self._extract_item_color(item, color_paths)
+            thai_mapping = None
+            if thai_sku_catalog is not None:
+                thai_mapping = thai_sku_catalog.resolve_brand_variant_any(code_values)
+                if thai_mapping is None:
+                    thai_mapping = thai_sku_catalog.resolve(code_raw)
+                if thai_mapping is None:
+                    raise ValueError(
+                        f"SKU nhãn '{code_raw}' chưa có mapping sang SKU POS Thái."
+                    )
+                selection_sku = thai_mapping.thai_sku
+                color_raw = thai_mapping.color_en
             qty = self._to_int(self._extract_first_value(item, qty_paths), fallback=1)
             qty = max(1, qty)
             unit_price = self._to_optional_float(self._extract_first_value(item, price_paths))
@@ -1463,7 +2485,15 @@ class PancakeToThaiDuongSyncService:
 
             if not code_raw:
                 raise ValueError("Thiếu mã SKU trong item Pancake.")
-            code_keys = self._candidate_sku_keys(code_raw)
+            code_keys: list[str] = []
+            for code_value in code_values:
+                for key in self._candidate_sku_keys(code_value):
+                    if key not in code_keys:
+                        code_keys.append(key)
+            if thai_mapping is not None:
+                for key in self._candidate_sku_keys(thai_mapping.thai_sku):
+                    if key not in code_keys:
+                        code_keys.append(key)
             if not code_keys:
                 raise ValueError("SKU Pancake không hợp lệ.")
             color_keys = self._color_candidate_keys(color_raw, color_alias, sku=code_raw)
@@ -1477,20 +2507,37 @@ class PancakeToThaiDuongSyncService:
                     candidates.extend(td_index.get(f"{code_key}|", []))
             if not candidates:
                 raise ValueError(f"Không tìm thấy SKU '{code_raw}' màu '{color_raw or 'trống'}' trên Thái Dương.")
+            if thai_mapping is not None:
+                canonical_key = self._normalize_sku(thai_mapping.thai_sku)
+                exact_candidates = [
+                    candidate
+                    for candidate in candidates
+                    if self._normalize_sku(candidate.get("sku")) == canonical_key
+                ]
+                if not exact_candidates:
+                    raise ValueError(
+                        f"POS Thái chưa có biến thể SKU chuẩn '{thai_mapping.thai_sku}' "
+                        f"cho mã nhãn '{thai_mapping.brand_variant_code}'."
+                    )
+                candidates = exact_candidates
             pick = self._select_product_candidate(
                 candidates,
-                source_sku=code_raw,
+                source_sku=selection_sku,
                 color_keys=color_keys,
             )
             mapped_items.append(
                 {
                     "product_id": pick.get("product_id"),
                     "variant_id": pick.get("variant_id"),
-                    "sku": pick.get("sku"),
-                    "color": pick.get("color"),
+                    "sku": thai_mapping.thai_sku if thai_mapping is not None else pick.get("sku"),
+                    "color": thai_mapping.color_en if thai_mapping is not None else pick.get("color"),
                     "quantity": qty,
                     "unit_price": unit_price,
                     "name": name or str(pick.get("name") or ""),
+                    "brand_variant_code": (
+                        thai_mapping.brand_variant_code if thai_mapping is not None else code_raw
+                    ),
+                    "mapping_version": thai_mapping.mapping_version if thai_mapping is not None else "",
                 }
             )
         return mapped_items
@@ -1544,6 +2591,7 @@ class PancakeToThaiDuongSyncService:
             reverse=True,
         )
         source_color_tokens = self._sku_color_tokens(source_sku)
+        source_descriptor_tokens = self._sku_descriptor_tokens(source_sku)
 
         def _score(candidate: dict[str, Any]) -> tuple[int, int]:
             candidate_sku = str(candidate.get("sku") or "")
@@ -1563,6 +2611,9 @@ class PancakeToThaiDuongSyncService:
             shared_source_colors = source_color_tokens & candidate_color_tokens
             if shared_source_colors:
                 score += 20 + sum(len(token) for token in shared_source_colors)
+            for descriptor in source_descriptor_tokens:
+                if descriptor in normalized_sku:
+                    score += 40 + len(descriptor)
             return score, matched_color_length
 
         return max(unique_candidates, key=_score)
@@ -1619,13 +2670,32 @@ class PancakeToThaiDuongSyncService:
                 result.update(group)
         return result
 
+    @classmethod
+    def _sku_descriptor_tokens(cls, value: str) -> set[str]:
+        """Return non-color style tokens such as COC from a source SKU."""
+        sizes = {"S", "M", "L", "XL", "XXL", "XXXL"}
+        result: set[str] = set()
+        for token in re.split(r"[-_:/\s]+", str(value or "")):
+            normalized = cls._normalize_compare_text(token)
+            if len(normalized) < 2 or normalized.upper() in sizes:
+                continue
+            if normalized in cls._sku_color_tokens(value):
+                continue
+            if re.fullmatch(r"[A-Z]*\d+", normalized.upper()):
+                continue
+            result.add(normalized)
+        return result
+
     @staticmethod
     def _extract_size_key(value: str) -> str:
         text = str(value or "").strip().upper()
         match = re.search(r"(?:^|[-_:/\s])((?:XX?L)|[SML])\s*$", text)
-        if not match:
-            return ""
-        return match.group(1)
+        if match:
+            return match.group(1)
+        for token in re.split(r"[-_:/\s]+", text):
+            if token in {"S", "M", "L", "XL", "XXL", "XXXL"}:
+                return token
+        return ""
 
     def _extract_item_color(self, item: dict[str, Any], color_paths: list[str]) -> str:
         direct = str(self._extract_first_value(item, color_paths) or "").strip()
@@ -1716,6 +2786,9 @@ class PancakeToThaiDuongSyncService:
     ) -> dict[str, Any]:
         pancake_cfg = cfg.get("pancake", {}) if isinstance(cfg.get("pancake"), dict) else {}
         method_paths = self._as_list(pancake_cfg.get("payment_method_paths"))
+        paid_status_paths = self._as_list(pancake_cfg.get("paid_status_paths"))
+        charged_by_card_paths = self._as_list(pancake_cfg.get("charged_by_card_paths"))
+        payment_note_paths = self._as_list(pancake_cfg.get("payment_note_paths"))
         transferred_paths = self._as_list(pancake_cfg.get("transferred_amount_paths"))
         deposit_paths = self._as_list(pancake_cfg.get("deposit_amount_paths"))
         exchange_original_amount_paths = self._as_list(
@@ -1737,6 +2810,23 @@ class PancakeToThaiDuongSyncService:
             money_minor_unit_factor = 1
         if not method_paths:
             method_paths = ["payment_method", "paymentType", "payment.type"]
+        if not paid_status_paths:
+            paid_status_paths = [
+                "payment_status",
+                "paymentStatus",
+                "payment.status",
+                "payment.payment_status",
+                "payment.paymentStatus",
+            ]
+        if not charged_by_card_paths:
+            charged_by_card_paths = [
+                "charged_by_card",
+                "chargedByCard",
+                "payment.charged_by_card",
+                "payment.chargedByCard",
+            ]
+        if not payment_note_paths:
+            payment_note_paths = ["note", "note_internal", "internal_note", "noteInternal"]
         if not transferred_paths:
             transferred_paths = ["transferred_amount", "paid_amount", "codTransferred"]
         if not deposit_paths:
@@ -1761,7 +2851,16 @@ class PancakeToThaiDuongSyncService:
                 "order_returned.order_id_to_returned",
             ]
         if not total_paths:
-            total_paths = ["total_price", "total", "cod"]
+            # Pancake exposes both the list price and the amount actually due.
+            # Use the discounted collection amount first so Thai Duong does not
+            # ask the customer for the pre-discount total.
+            total_paths = [
+                "money_to_collect",
+                "total_price_after_sub_discount",
+                "cod",
+                "total_price",
+                "total",
+            ]
         if not transfer_keywords:
             transfer_keywords = {"transfer", "chuyenkhoan", "prepaid", "thanhtoantruoc"}
         if not deposit_keywords:
@@ -1799,12 +2898,14 @@ class PancakeToThaiDuongSyncService:
         if total_amount is None:
             total_amount = 0.0
 
-        has_transfer_keyword = any(keyword in method_text for keyword in transfer_keywords)
-        has_deposit_keyword = any(keyword in method_text for keyword in deposit_keywords)
-        has_cod_keyword = any(keyword in method_text for keyword in cod_keywords)
-        has_transfer_amount = transferred_amount is not None and transferred_amount > 0
-        has_transfer = has_transfer_keyword or (has_transfer_amount and not has_cod_keyword and not has_deposit_keyword)
-        has_deposit = has_deposit_keyword
+        charged_by_card_amount = self._scale_money_to_major_unit(
+            self._to_optional_float(self._extract_first_value(order, charged_by_card_paths)),
+            money_minor_unit_factor,
+        )
+
+        # Exchange orders have their own collection values.  Evaluate this
+        # before the generic paid-online rule so a fully paid exchange with
+        # zero transfer is still sent as COD using Pancake's amount due.
         has_exchange_marker = self._has_meaningful_value(exchange_marker)
         has_exchange_amount = exchange_original_amount is not None and exchange_original_amount > 0
         if has_exchange_marker or has_exchange_amount:
@@ -1814,14 +2915,48 @@ class PancakeToThaiDuongSyncService:
                 remaining_amount = max(0.0, float(total_amount) - original_amount)
             else:
                 remaining_amount = max(0.0, remaining_amount)
+            exchange_transfer = max(0.0, transferred_amount or 0.0)
+            if exchange_transfer > 0:
+                return {
+                    "payment_type": "TRANSFER",
+                    "deposit_amount": self._round_money(exchange_transfer),
+                    "cod_amount": self._round_money(float(remaining_amount)),
+                    "rule": "exchange_transfer",
+                }
             return {
                 "payment_type": "COD",
                 "deposit_amount": 0.0,
                 "cod_amount": self._round_money(float(remaining_amount)),
                 "rule": "exchange",
             }
+
+        if self._is_paid_web_order(
+            order=order,
+            cfg=cfg,
+            method_text=method_text,
+            paid_status_paths=paid_status_paths,
+            payment_note_paths=payment_note_paths,
+            charged_by_card_amount=charged_by_card_amount,
+            total_amount=total_amount,
+            cod_amount=exchange_remaining_amount,
+        ):
+            return {
+                "payment_type": "TRANSFER",
+                "deposit_amount": 0.0,
+                "cod_amount": 0.0,
+                "rule": "web_paid",
+            }
+
+        has_transfer_keyword = any(keyword in method_text for keyword in transfer_keywords)
+        has_deposit_keyword = any(keyword in method_text for keyword in deposit_keywords)
+        has_cod_keyword = any(keyword in method_text for keyword in cod_keywords)
+        has_transfer_amount = transferred_amount is not None and transferred_amount > 0
+        has_transfer = has_transfer_keyword or (has_transfer_amount and not has_cod_keyword and not has_deposit_keyword)
+        has_deposit = has_deposit_keyword
         if has_transfer:
-            transferred = transferred_amount if transferred_amount is not None else total_amount
+            transferred = transferred_amount
+            if transferred is None or transferred <= 0:
+                transferred = deposit_amount if deposit_amount is not None else total_amount
             return {
                 "payment_type": "TRANSFER",
                 "deposit_amount": self._round_money(transferred),
@@ -1830,11 +2965,10 @@ class PancakeToThaiDuongSyncService:
             }
         if (deposit_amount is not None and deposit_amount > 0) or has_deposit:
             real_deposit = max(0.0, deposit_amount or 0.0)
-            cod_amount = max(0.0, float(total_amount) - real_deposit)
             return {
-                "payment_type": "COD",
+                "payment_type": "TRANSFER",
                 "deposit_amount": self._round_money(real_deposit),
-                "cod_amount": self._round_money(cod_amount),
+                "cod_amount": self._round_money(float(total_amount)),
                 "rule": "deposit",
             }
         return {
@@ -1843,6 +2977,67 @@ class PancakeToThaiDuongSyncService:
             "cod_amount": self._round_money(float(total_amount)),
             "rule": "cod",
         }
+
+    def _is_paid_web_order(
+        self,
+        *,
+        order: dict[str, Any],
+        cfg: dict[str, Any],
+        method_text: str,
+        paid_status_paths: list[str],
+        payment_note_paths: list[str],
+        charged_by_card_amount: float | None,
+        total_amount: float,
+        cod_amount: float | None,
+    ) -> bool:
+        sale_behavior = self._resolve_sale_behavior(order, cfg)
+        is_web_source = bool(sale_behavior.get("is_dropo_landing"))
+
+        pancake_cfg = cfg.get("pancake", {}) if isinstance(cfg.get("pancake"), dict) else {}
+        paid_status_values = self._to_keyword_set(pancake_cfg.get("paid_status_values")) or {
+            "paid",
+            "completed",
+            "success",
+            "dathanhtoan",
+        }
+        online_payment_keywords = self._to_keyword_set(
+            pancake_cfg.get("online_payment_method_keywords")
+        ) or {
+            "paypal",
+            "online",
+            "onlinecard",
+            "thanhtoanonline",
+            "card",
+            "paid",
+        }
+        status_text = self._normalize_compare_text(
+            str(self._extract_first_value(order, paid_status_paths) or "")
+        )
+        has_paid_status = status_text in paid_status_values
+        has_online_method = any(keyword in method_text for keyword in online_payment_keywords)
+        payment_note = self._normalize_compare_text(
+            " ".join(
+                str(value).strip()
+                for value in self._extract_values(order, payment_note_paths)
+                if str(value).strip()
+            )
+        )
+        has_paypal_note = "paypal" in payment_note and "cod" not in payment_note
+        has_full_card_payment = (
+            charged_by_card_amount is not None
+            and charged_by_card_amount > 0
+            and (cod_amount is None or cod_amount <= 0)
+            and (total_amount <= 0 or charged_by_card_amount >= total_amount)
+        )
+        # Web orders normally carry the Dropo marker, but Pancake's order
+        # detail can omit source/note fields. A complete card payment is an
+        # explicit enough signal to preserve the paid-online payment state.
+        return (
+            (is_web_source and has_paid_status)
+            or (has_online_method and (is_web_source or has_full_card_payment))
+            or has_paypal_note
+            or has_full_card_payment
+        )
 
     def _build_payload(
         self,
@@ -1876,7 +3071,12 @@ class PancakeToThaiDuongSyncService:
         payload_items = [item for item in payload_items if isinstance(item, dict) and item]
 
         order_label = order_code or order_id
-        note = f"{self._pancake_source_label()} order {order_label}"
+        note = self._build_thai_duong_note(
+            order=order,
+            order_id=order_id,
+            order_label=order_label,
+            cfg=cfg,
+        )
         customer_code = self._resolve_td_customer_code()
         sale_behavior = self._resolve_sale_behavior(order, cfg)
         need_sale_confirm_value = bool(sale_behavior["need_sale_value"])
@@ -1900,6 +3100,8 @@ class PancakeToThaiDuongSyncService:
             path = str(field_cfg.get(cfg_key, "")).strip()
             if path:
                 self._set_path(payload, path, value)
+        if sale_behavior.get("is_dropo_landing"):
+            payload["orderConfirmStatus"] = "DRAFT"
 
         extra_map = field_cfg.get("copy_from_order", {})
         if isinstance(extra_map, dict):
@@ -1914,6 +3116,43 @@ class PancakeToThaiDuongSyncService:
                     value = ""
                 self._set_path(payload, str(target_path), value)
         return payload
+
+    def _build_thai_duong_note(
+        self,
+        *,
+        order: dict[str, Any],
+        order_id: str,
+        order_label: str,
+        cfg: dict[str, Any],
+    ) -> str:
+        """Keep the sales note and both system references together.
+
+        Pancake already stores the storefront/customer note in ``note``. The
+        old Thai Duong payload replaced that context with only a generic
+        ``Pancake order ...`` label, which made a note entered by sales or the
+        customer disappear on the downstream order. Preserve the note while
+        adding stable Pancake references so sales can search either system.
+        """
+        source_label = self._pancake_source_label()
+        parts = [
+            f"{source_label} order {order_label}",
+            f"Pancake ID: {order_id}",
+        ]
+        pancake_cfg = cfg.get("pancake", {}) if isinstance(cfg.get("pancake"), dict) else {}
+        landing_rule = pancake_cfg.get("dropo_landing_rule", {})
+        if not isinstance(landing_rule, dict):
+            landing_rule = {}
+        note_paths = self._as_list(landing_rule.get("note_paths")) or [
+            "note",
+            "note_internal",
+            "internal_note",
+            "noteInternal",
+        ]
+        source_note = str(self._extract_first_value(order, note_paths) or "").strip()
+        generic_note = f"{source_label} order {order_label}".casefold()
+        if source_note and source_note.casefold() != generic_note:
+            parts.append(f"Ghi chú: {source_note[:1500]}")
+        return " | ".join(parts)
 
     def _build_payload_item(self, item: dict[str, Any], item_key_cfg: dict[str, Any]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -2183,6 +3422,16 @@ class PancakeToThaiDuongSyncService:
             result.append(normalized)
 
         _add(raw)
+        # Keep the stable product prefix as a fallback key. Some Pancake
+        # variants put the style name before/after the color, while Thai
+        # Duong stores that style inside the SKU (for example JCV123 COC vs
+        # JCV123_TAY_COC). Color and size matching still disambiguate it.
+        compact_raw = PancakeToThaiDuongSyncService._normalize_sku(raw)
+        # Thai Duong SKUs can start with a warehouse/customer prefix such as
+        # THA356 before the actual product code (JCV123). Keep every stable
+        # letter+number code so either source layout can meet on JCV123.
+        for base_match in re.finditer(r"[A-Z]{2,}\d+", compact_raw):
+            _add(base_match.group(0))
         tokens = [token.strip() for token in raw.split("-") if token.strip()]
         if len(tokens) >= 2 and re.fullmatch(r"[A-Za-z]{2,}\d+", tokens[0]):
             _add("-".join(tokens[1:]))
@@ -2288,6 +3537,26 @@ class PancakeToThaiDuongSyncService:
             return defaults
         return self._deep_merge(defaults, payload)
 
+    def _load_thai_sku_catalog(self, cfg: dict[str, Any]) -> ThaiSkuCatalog | None:
+        """Load the optional strict brand-code -> Thai POS SKU catalog."""
+
+        if self._thai_sku_catalog_loaded:
+            return self._thai_sku_catalog
+        self._thai_sku_catalog_loaded = True
+        td_cfg = cfg.get("thai_duong", {}) if isinstance(cfg.get("thai_duong"), dict) else {}
+        catalog_cfg = td_cfg.get("sku_catalog", {})
+        if not isinstance(catalog_cfg, dict) or not bool(catalog_cfg.get("enabled", False)):
+            return None
+        raw_path = str(catalog_cfg.get("mapping_path") or "config/thai_sku_mapping.json").strip()
+        path = Path(raw_path)
+        if not path.is_absolute():
+            path = self.settings.project_root / path
+        try:
+            self._thai_sku_catalog = load_catalog(path)
+        except ThaiSkuCatalogError as exc:
+            raise ValueError(f"SKU catalog Thái không hợp lệ: {exc}") from exc
+        return self._thai_sku_catalog
+
     def _load_color_alias(self) -> dict[str, str]:
         path = self.settings.pancake_td_color_alias_config_path
         if not path.exists():
@@ -2317,7 +3586,7 @@ class PancakeToThaiDuongSyncService:
     def _load_state(self) -> dict[str, Any]:
         path = self.settings.pancake_td_sync_state_file
         if not path.exists():
-            return {"cursor_ts": 0, "processed_order_ids": {}}
+            return {"cursor_ts": 0, "processed_order_ids": {}, "cancel_watch_order_ids": {}}
         try:
             payload = load_json(path)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -2335,12 +3604,22 @@ class PancakeToThaiDuongSyncService:
                     backup_path,
                     exc,
                 )
-            return {"cursor_ts": 0, "processed_order_ids": {}}
+            return {"cursor_ts": 0, "processed_order_ids": {}, "cancel_watch_order_ids": {}}
         if not isinstance(payload, dict):
-            return {"cursor_ts": 0, "processed_order_ids": {}}
+            return {"cursor_ts": 0, "processed_order_ids": {}, "cancel_watch_order_ids": {}}
         payload.setdefault("cursor_ts", 0)
         payload.setdefault("processed_order_ids", {})
+        if "cancel_watch_order_ids" not in payload:
+            processed = payload.get("processed_order_ids", {})
+            payload["cancel_watch_order_ids"] = {
+                str(order_id).strip(): {"order_code": "", "added_at": ""}
+                for order_id in processed
+                if str(order_id).strip()
+            }
+        payload.setdefault("cancel_watch_cursor", 0)
         payload.setdefault("failed_order_ids", {})
+        payload.setdefault("processed_order_cancel_errors", {})
+        payload.setdefault("pancake_auto_confirm_errors", {})
         payload.setdefault("pancake_fetch_pause_until_ts", 0)
         payload.setdefault("last_pancake_fetch_error", {})
         return payload
@@ -2514,7 +3793,7 @@ class PancakeToThaiDuongSyncService:
                 "cursor_overlap_seconds": 120,
                 "state_retention_days": 60,
                 "max_lookback_hours": 24,
-                "manual_order_lookup_hours": 720,
+                "manual_order_lookup_hours": 8760,
                 "today_only_local": True,
                 "auth_error_pause_minutes": 20,
                 "failed_order_retry_minutes": 5,
@@ -2540,11 +3819,13 @@ class PancakeToThaiDuongSyncService:
                 "order_created_at_paths": ["inserted_at", "created_at"],
                 "items_paths": ["items[]"],
                 "item_code_paths": [
+                    "variation_info.product_id",
                     "variation_info.custom_id",
                     "variation_info.id",
-                    "variation_info.product_id",
                     "variation_info.sku",
                     "variation_info.code",
+                    "variation_info.display_id",
+                    "variation_info.product_display_id",
                     "sku",
                     "code",
                 ],
@@ -2552,7 +3833,21 @@ class PancakeToThaiDuongSyncService:
                 "item_quantity_paths": ["quantity", "qty"],
                 "item_price_paths": ["variation_info.retail_price", "price", "sale_price"],
                 "item_name_paths": ["variation_info.name", "name", "product_name"],
-                "payment_method_paths": ["payment_method", "paymentType", "payment.type"],
+                "payment_method_paths": ["payment_method", "paymentType", "payment.type", "paymentMethod"],
+                "paid_status_paths": [
+                    "payment_status",
+                    "paymentStatus",
+                    "payment.status",
+                    "payment.payment_status",
+                    "payment.paymentStatus",
+                ],
+                "charged_by_card_paths": [
+                    "charged_by_card",
+                    "chargedByCard",
+                    "payment.charged_by_card",
+                    "payment.chargedByCard",
+                ],
+                "payment_note_paths": ["note", "note_internal", "internal_note", "noteInternal"],
                 "transferred_amount_paths": [
                     "transferred_amount",
                     "transfer_money",
@@ -2576,7 +3871,13 @@ class PancakeToThaiDuongSyncService:
                     "order_returned",
                     "order_returned.order_id_to_returned",
                 ],
-                "total_amount_paths": ["total_price", "total", "cod"],
+                "total_amount_paths": [
+                    "money_to_collect",
+                    "total_price_after_sub_discount",
+                    "cod",
+                    "total_price",
+                    "total",
+                ],
                 "money_minor_unit_factor": 1,
                 "payment_method_transfer_keywords": [
                     "transfer",
@@ -2586,10 +3887,35 @@ class PancakeToThaiDuongSyncService:
                 ],
                 "payment_method_deposit_keywords": ["coc", "deposit"],
                 "payment_method_cod_keywords": ["cod", "thu ho", "cash on delivery"],
+                "paid_status_values": ["paid", "completed", "success", "da thanh toan"],
+                "online_payment_method_keywords": [
+                    "paypal",
+                    "online",
+                    "online card",
+                    "online_card",
+                    "thanh toan online",
+                    "card",
+                    "paid",
+                ],
+                "detail_fetch": {
+                    "enabled": True,
+                },
                 "dropo_landing_rule": {
                     "enabled": True,
                     "note_paths": ["note", "note_internal", "internal_note", "noteInternal"],
-                    "source_markers": ["Dropo landing"],
+                    "source_paths": [
+                        "ads_source",
+                        "adsSource",
+                        "source",
+                        "source_name",
+                        "sourceName",
+                        "order_source",
+                        "orderSource",
+                        "landing_url",
+                        "source_url",
+                        "url",
+                    ],
+                    "source_markers": ["Dropo landing", "Dropo", "jcdejc.com", "vayxath.com", "dropo.io"],
                     "order_status_value": "DRAFT",
                     "need_sale_value": True,
                     "config_fee_value": 1,
@@ -2605,6 +3931,14 @@ class PancakeToThaiDuongSyncService:
                         "verify_after_update": True,
                         "extra_payload": {},
                     },
+                },
+                "cancel_status_sync": {
+                    "enabled": True,
+                    "watch_enabled": True,
+                    "watch_batch_size": 25,
+                    "status_paths": ["status"],
+                    "cancelled_statuses": [6],
+                    "detail_endpoint": "/shops/{shop_id}/orders/{order_id}",
                 },
                 "print_note_sync": {
                     "enabled": False,
@@ -2636,6 +3970,10 @@ class PancakeToThaiDuongSyncService:
                 },
             },
             "thai_duong": {
+                "sku_catalog": {
+                    "enabled": False,
+                    "mapping_path": "config/thai_sku_mapping.json",
+                },
                 "product_endpoint": {
                     "base_url_env": "THAI_DUONG_API_BASE_URL",
                     "token_env": "THAI_DUONG_API_TOKEN",
@@ -2680,6 +4018,29 @@ class PancakeToThaiDuongSyncService:
                     "method": "POST",
                     "path": "/api/v1/orders",
                 },
+                "order_update_endpoint": {
+                    "base_url_env": "THAI_DUONG_API_BASE_URL",
+                    "method": "PUT",
+                    "path": "/api/v1/orders/{order_id}",
+                    "use_session_login": True,
+                    "login_path": "/api/v1/auth/login",
+                },
+                "cancel_status_sync": {
+                    "enabled": True,
+                    "order_id_paths": ["id", "data.id", "data.data.id", "data.order.id", "result.id"],
+                    "order_status_paths": ["orderStatus", "status", "data.orderStatus", "data.status"],
+                    "order_status_field": "orderStatus",
+                    "intermediate_status": "DRAFT",
+                    "cancelled_status": "CANCEL",
+                    "already_cancelled_values": ["CANCEL", "CANCELED", "CANCELLED"],
+                    "update_endpoint": {
+                        "base_url_env": "THAI_DUONG_API_BASE_URL",
+                        "method": "PUT",
+                        "path": "/api/v1/orders/update-status-order/{order_id}",
+                        "use_session_login": True,
+                        "login_path": "/api/v1/auth/login",
+                    },
+                },
                 "sale_status_sync": {
                     "enabled": True,
                     "order_id_paths": ["id", "data.id", "data.data.id", "data.order.id", "result.id"],
@@ -2702,6 +4063,23 @@ class PancakeToThaiDuongSyncService:
                 },
                 "payment_sync": {
                     "enabled": True,
+                    "include_products": False,
+                    "update_endpoint": {
+                        "base_url_env": "THAI_DUONG_API_BASE_URL",
+                        "method": "PUT",
+                        "path": "/api/v1/orders/{order_id}",
+                        "use_session_login": True,
+                        "login_path": "/api/v1/auth/login",
+                    },
+                },
+                "order_content_sync": {
+                    "enabled": False,
+                    "products_path": "products",
+                    "remote_products_path": "products",
+                    "item_payload_keys": {
+                        "quantity": "quantity",
+                        "sku": "sku",
+                    },
                     "update_endpoint": {
                         "base_url_env": "THAI_DUONG_API_BASE_URL",
                         "method": "PUT",
