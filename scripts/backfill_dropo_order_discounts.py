@@ -76,17 +76,32 @@ def _update_pricing(
     bridge: DropoPancakeBridge,
     order_id: str,
     expected_total: int,
+    *,
+    restore_web_price: bool = False,
 ) -> tuple[int, int]:
     current = pancake.get_order_detail(order_id)
     actual_total = bridge._to_int(current.get("total_price"))
-    if actual_total <= expected_total:
+    if actual_total == expected_total:
         return actual_total, 0
-    discount = actual_total - expected_total
+    if actual_total < expected_total and not restore_web_price:
+        return actual_total, 0
+
     payload = copy.deepcopy(current)
     items = payload.get("items")
     if not isinstance(items, list) or not items:
-        raise RuntimeError("đơn không có items để phân bổ giảm giá")
-    bridge._apply_item_discounts(items, discount)
+        raise RuntimeError("đơn không có items để sửa giá")
+
+    if restore_web_price:
+        # Đơn storefront JC đã trả về giá gốc: xoá discount ở từng item,
+        # không đụng items/variation/status ngoài phần pricing.
+        for item in items:
+            if isinstance(item, dict):
+                item["discount_each_product"] = 0
+                item["is_discount_percent"] = False
+        discount = 0
+    else:
+        discount = actual_total - expected_total
+        bridge._apply_item_discounts(items, discount)
     payload["total_price"] = expected_total
     payload["total_discount"] = discount
     path = f"/shops/{pancake.settings.pancake_shop_id}/orders/{order_id}"
@@ -106,7 +121,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Backfill giảm giá Dropo cho đơn Jennie trên Pancake.")
     parser.add_argument("--live", action="store_true", help="Ghi thay đổi thật lên Pancake.")
     parser.add_argument("--order-id", action="append", default=[], help="Chỉ xử lý Order ID này; có thể lặp.")
+    parser.add_argument(
+        "--restore-web-price",
+        action="store_true",
+        help="Khôi phục giá gốc cho các order-id được chỉ định (chỉ dùng cho storefront web).",
+    )
     args = parser.parse_args()
+    if args.restore_web_price and not args.order_id:
+        parser.error("--restore-web-price bắt buộc đi cùng --order-id")
 
     _apply_config_defaults()
     settings = load_settings(require_app_credentials=False)
@@ -125,14 +147,25 @@ def main() -> int:
         try:
             current = pancake.get_order_detail(order_id)
             actual_total = bridge._to_int(current.get("total_price"))
-            if actual_total <= expected_total:
+            if actual_total == expected_total:
                 skipped += 1
                 print(f"SKIP {order_id} pancake={actual_total} sheet={expected_total}")
                 continue
-            if not args.live:
-                print(f"DRY  {order_id} pancake={actual_total} sheet={expected_total} discount={actual_total - expected_total}")
+            if actual_total < expected_total and not args.restore_web_price:
+                skipped += 1
+                print(f"SKIP {order_id} pancake={actual_total} sheet={expected_total} (underpriced; use --restore-web-price)")
                 continue
-            persisted_total, discount = _update_pricing(pancake, bridge, order_id, expected_total)
+            if not args.live:
+                action = "restore" if args.restore_web_price else "discount"
+                print(f"DRY  {order_id} pancake={actual_total} sheet={expected_total} action={action}")
+                continue
+            persisted_total, discount = _update_pricing(
+                pancake,
+                bridge,
+                order_id,
+                expected_total,
+                restore_web_price=args.restore_web_price,
+            )
             updated += 1
             print(f"OK   {order_id} total={persisted_total} discount={discount}")
         except Exception as exc:  # noqa: BLE001
