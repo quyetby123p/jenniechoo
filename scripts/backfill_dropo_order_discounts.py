@@ -71,6 +71,47 @@ def _sheet_orders(bridge: DropoPancakeBridge) -> list[tuple[str, int]]:
     return result
 
 
+def _existing_discount_minor(bridge: DropoPancakeBridge, order: dict) -> int:
+    """Return any discount still present in a Pancake order payload.
+
+    Pancake can report the gross ``total_price`` while the POS UI separately
+    shows a discount and a lower amount due. Therefore comparing only
+    ``total_price`` misses stale web discounts.
+    """
+    totals = [
+        bridge._to_int(order.get(key))
+        for key in ("total_discount", "discount", "discount_amount", "discount_price")
+    ]
+    item_total = 0
+    items = order.get("items")
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            quantity = max(
+                1,
+                bridge._to_int(
+                    item.get("quantity")
+                    or item.get("qty")
+                    or item.get("amount")
+                    or 1
+                ),
+            )
+            item_discount = max(
+                (
+                    bridge._to_int(item.get(key))
+                    for key in (
+                        "discount_each_product",
+                        "discount",
+                        "discount_amount",
+                        "discount_price",
+                    )
+                ),
+                default=0,
+            )
+            item_total += item_discount * quantity
+    return max([*totals, item_total], default=0)
+
 def _update_pricing(
     pancake: PancakePosClient,
     bridge: DropoPancakeBridge,
@@ -81,7 +122,8 @@ def _update_pricing(
 ) -> tuple[int, int]:
     current = pancake.get_order_detail(order_id)
     actual_total = bridge._to_int(current.get("total_price"))
-    if actual_total == expected_total:
+    existing_discount = _existing_discount_minor(bridge, current)
+    if actual_total == expected_total and not (restore_web_price and existing_discount > 0):
         return actual_total, 0
     if actual_total < expected_total and not restore_web_price:
         return actual_total, 0
@@ -114,6 +156,8 @@ def _update_pricing(
     persisted_total = bridge._to_int(latest.get("total_price"))
     if persisted_total != expected_total:
         raise RuntimeError(f"Pancake lưu tổng {persisted_total}, cần {expected_total}")
+    if restore_web_price and _existing_discount_minor(bridge, latest) > 0:
+        raise RuntimeError("Pancake vẫn còn discount sau khi khôi phục giá web")
     return persisted_total, discount
 
 
@@ -147,7 +191,8 @@ def main() -> int:
         try:
             current = pancake.get_order_detail(order_id)
             actual_total = bridge._to_int(current.get("total_price"))
-            if actual_total == expected_total:
+            existing_discount = _existing_discount_minor(bridge, current)
+            if actual_total == expected_total and not (args.restore_web_price and existing_discount > 0):
                 skipped += 1
                 print(f"SKIP {order_id} pancake={actual_total} sheet={expected_total}")
                 continue
