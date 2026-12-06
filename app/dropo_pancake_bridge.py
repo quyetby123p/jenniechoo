@@ -964,12 +964,13 @@ class DropoPancakeBridge:
             for i in items
         )
         if is_web_storefront:
-            # Web-orders already contain the final price from the storefront.
-            # Never infer a legacy/catalog sale here: doing so would make a
-            # full-price order arrive in Pancake with an unexpected discount.
+            # The Sheet total is the source of truth for the price the
+            # customer actually saw. Preserve a historical web sale only when
+            # that total is below the catalog subtotal; full-price web orders
+            # therefore arrive in Pancake without a stale forced discount.
             total_discount = (
-                self._percent_discount_minor(items, WEB_SALE_PERCENT)
-                if WEB_SALE_PERCENT > 0
+                subtotal - total_minor
+                if subtotal > 0 and 0 < total_minor < subtotal
                 else 0
             )
         else:
@@ -977,11 +978,7 @@ class DropoPancakeBridge:
         self._apply_item_discounts(
             items,
             total_discount,
-            fixed_percent=(
-                WEB_SALE_PERCENT
-                if is_web_storefront and WEB_SALE_PERCENT > 0
-                else None
-            ),
+            fixed_percent=None,
         )
         # Nếu landing cũ chưa biết SALE hoặc khách sửa tổng tiền, vẫn ép giá
         # phải thu về đúng mức giảm tối thiểu của các mã SALE.
