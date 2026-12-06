@@ -44,12 +44,11 @@ COL_SYNC_STATUS = "Sync status"
 SKIP_PREFIX = "BỎ QUA"
 HANOI_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
-# Giá SALE legacy của storefront/landing cũ: tính theo từng sản phẩm, giảm 15%.
-# Riêng storefront JC hiện tại có chương trình giảm toàn site; mức mới được
-# áp dụng theo nguồn đơn ở WEB_SALE_PERCENT bên dưới để không ảnh hưởng nguồn
-# Dropo/VAYXA khác.
+# Giá SALE legacy của các nguồn Dropo/VAYXA cũ: tính theo từng sản phẩm,
+# giảm 15%. Storefront JC hiện tại đã trả về giá gốc nên không được tự áp sale
+# khi link đơn sang Pancake.
 SALE_PERCENT = 15
-WEB_SALE_PERCENT = 25
+WEB_SALE_PERCENT = 0
 SALE_PRODUCT_CODES = frozenset({
     "JC-A-146", "JC-A-158", "JC-Q-158",
     "JC-V-145", "JC-V-123", "JC-V-236",
@@ -965,17 +964,24 @@ class DropoPancakeBridge:
             for i in items
         )
         if is_web_storefront:
-            # The independent JC storefront now applies 25% to every product.
-            # Derive the Dropo/Pancake discount from the catalog retail price,
-            # not from a potentially stale Sheet total, so COD and POS always
-            # receive the same amount the customer saw online.
-            total_discount = self._percent_discount_minor(items, WEB_SALE_PERCENT)
+            # Web-orders already contain the final price from the storefront.
+            # Never infer a legacy/catalog sale here: doing so would make a
+            # full-price order arrive in Pancake with an unexpected discount.
+            total_discount = (
+                self._percent_discount_minor(items, WEB_SALE_PERCENT)
+                if WEB_SALE_PERCENT > 0
+                else 0
+            )
         else:
             total_discount = self._order_discount_minor(items, total_minor)
         self._apply_item_discounts(
             items,
             total_discount,
-            fixed_percent=WEB_SALE_PERCENT if is_web_storefront else None,
+            fixed_percent=(
+                WEB_SALE_PERCENT
+                if is_web_storefront and WEB_SALE_PERCENT > 0
+                else None
+            ),
         )
         # Nếu landing cũ chưa biết SALE hoặc khách sửa tổng tiền, vẫn ép giá
         # phải thu về đúng mức giảm tối thiểu của các mã SALE.
