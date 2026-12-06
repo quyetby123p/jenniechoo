@@ -1881,8 +1881,15 @@ class DropoPancakeBridge:
 
     @staticmethod
     def _norm_geo_match(value: Any) -> str:
-        """Chuẩn hóa tên địa danh nhưng giữ chữ Thái để còn match được."""
-        text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+        """Chuẩn hóa tên địa danh nhưng giữ chữ Thái để còn match được.
+
+        Một số form/mobile keyboard trả về các ký tự Thái cổ thay cho ký tự
+        chuẩn (ví dụ หนอฃแขม thay vì หนองแขม). Chuẩn hóa hai biến thể này
+        trước khi đối chiếu geo để không bỏ qua đơn hợp lệ chỉ vì lỗi ký tự
+        trong địa chỉ tự do.
+        """
+        text = str(value or "").replace("ฃ", "ง").replace("ฅ", "ค")
+        text = unicodedata.normalize("NFKC", text).casefold()
         return "".join(ch for ch in text if ch.isalnum())
 
     @classmethod
