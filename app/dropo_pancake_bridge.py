@@ -599,6 +599,56 @@ class DropoPancakeBridge:
             }
             if retail > 0:
                 item["variation_info"]["retail_price"] = retail
+            # The Sheet is the source of truth for the amount the customer
+            # actually saw on the storefront.  Keep the per-line web price
+            # temporarily so build_order_payload can send Pancake an exact
+            # item discount instead of proportionally redistributing the
+            # order-level difference across variants.
+            sheet_price_raw = ""
+            for price_name in (
+                "Unit price",
+                "unit_price",
+                "Đơn giá",
+                "Gia don",
+                "Giá",
+                "Giá bán",
+                "price",
+            ):
+                candidate_price = detail_get(price_name)
+                if str(candidate_price or "").strip():
+                    sheet_price_raw = candidate_price
+                    break
+            if not sheet_price_raw:
+                for price_name in (
+                    f"unit_price{index}",
+                    f"gia{index}",
+                    f"Giá {index}",
+                    f"Đơn giá {index}",
+                ):
+                    candidate_price = get(price_name)
+                    if str(candidate_price or "").strip():
+                        sheet_price_raw = candidate_price
+                        break
+            if not sheet_price_raw and len(codes) == 1:
+                for price_name in (
+                    "Unit price",
+                    "unit_price",
+                    "Đơn giá",
+                    "Gia don",
+                    "Giá",
+                    "Giá bán",
+                    "price",
+                ):
+                    candidate_price = get(price_name)
+                    if str(candidate_price or "").strip():
+                        sheet_price_raw = candidate_price
+                        break
+            sheet_price_minor = self._to_minor(
+                sheet_price_raw,
+                self.config.price_scale if self.config.price_scale > 0 else 1,
+            )
+            if sheet_price_minor > 0:
+                item["variation_info"]["web_unit_price"] = sheet_price_minor
             items.append(item)
         return items
 
@@ -796,7 +846,13 @@ class DropoPancakeBridge:
             if retail_minor <= 0 or quantity <= 0:
                 continue
             sale_unit = 0
-            if self._item_product_code(item) in SALE_PRODUCT_CODES:
+            web_unit_price = self._to_int(info.get("web_unit_price"))
+            if web_unit_price > 0 and web_unit_price <= retail_minor:
+                # Exact Sheet line price wins over the legacy sale fallback.
+                # Pancake receives the difference per unit, preserving the
+                # selected color/size line price without rounding drift.
+                sale_unit = retail_minor - web_unit_price
+            elif self._item_product_code(item) in SALE_PRODUCT_CODES:
                 sale_unit = (retail_minor // 100) * SALE_PERCENT // 100 * 100
             sale_line = min(retail_minor * quantity, sale_unit * quantity)
             sale_total += sale_line
@@ -968,11 +1024,23 @@ class DropoPancakeBridge:
             # customer actually saw. Preserve a historical web sale only when
             # that total is below the catalog subtotal; full-price web orders
             # therefore arrive in Pancake without a stale forced discount.
-            total_discount = (
-                subtotal - total_minor
-                if subtotal > 0 and 0 < total_minor < subtotal
-                else 0
-            )
+            web_prices = [
+                self._to_int(i.get("variation_info", {}).get("web_unit_price"))
+                for i in items
+            ]
+            if web_prices and all(price > 0 for price in web_prices):
+                sheet_total = sum(
+                    price * self._to_int(item.get("quantity"))
+                    for price, item in zip(web_prices, items)
+                )
+                total_discount = max(0, subtotal - sheet_total)
+                total_minor = sheet_total
+            else:
+                total_discount = (
+                    subtotal - total_minor
+                    if subtotal > 0 and 0 < total_minor < subtotal
+                    else 0
+                )
         else:
             total_discount = self._order_discount_minor(items, total_minor)
         self._apply_item_discounts(
@@ -980,6 +1048,8 @@ class DropoPancakeBridge:
             total_discount,
             fixed_percent=None,
         )
+        for item in items:
+            (item.get("variation_info") or {}).pop("web_unit_price", None)
         # Nếu landing cũ chưa biết SALE hoặc khách sửa tổng tiền, vẫn ép giá
         # phải thu về đúng mức giảm tối thiểu của các mã SALE.
         effective_total = total_minor
