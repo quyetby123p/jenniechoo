@@ -6,7 +6,17 @@ on:
   workflow_dispatch:
     inputs:
       live:
-        description: "Tạo đơn thật trong Pancake (bỏ chọn để chỉ dry-run)"
+        description: "Tạo/sửa đơn thật trong Pancake (bỏ chọn để chỉ dry-run)"
+        required: false
+        default: false
+        type: boolean
+      repair_order_id:
+        description: "Order ID Pancake cần khôi phục giá web; để trống để chạy sync bình thường"
+        required: false
+        default: ""
+        type: string
+      restore_web_price:
+        description: "Khôi phục giá gốc theo Sheet cho order_id đã chỉ định"
         required: false
         default: false
         type: boolean
@@ -71,7 +81,18 @@ jobs:
             exit 1
           fi
 
+      - name: Repair existing web order price
+        if: ${{ inputs.repair_order_id != '' && inputs.restore_web_price == true }}
+        shell: bash
+        run: |
+          args=("--order-id" "${{ inputs.repair_order_id }}" "--restore-web-price")
+          if [ "${{ inputs.live }}" = "true" ]; then
+            args+=("--live")
+          fi
+          python scripts/backfill_dropo_order_discounts.py "${args[@]}"
+
       - name: Sync Jennie orders
+        if: ${{ inputs.repair_order_id == '' || inputs.restore_web_price != true }}
         shell: bash
         run: |
           args=("--profile" "main" "--once" "--verbose")
