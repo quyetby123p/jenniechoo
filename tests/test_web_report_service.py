@@ -811,6 +811,27 @@ def test_pnl_includes_doi_soat_fees_and_fixed_operating_costs(tmp_path: Path) ->
     assert pnl["pnl_vnd"] == -17_683_200
 
 
+def test_order_revenue_uses_pancake_net_revenue_field(tmp_path: Path) -> None:
+    service = WebReportService(
+        settings=_dummy_settings(tmp_path),
+        logger=logging.getLogger("test"),
+        pancake_client=_FakePancakeClient([]),
+        meta_client=_FakeMetaClient(spend_vnd=0),
+    )
+
+    assert service._extract_order_total_minor(
+        {
+            "total_price": 7_175_000,
+            "total_price_after_sub_discount": 5_705_100,
+            "money_to_collect": 5_705_100,
+        }
+    ) == 5_705_100
+    assert service._extract_order_total_minor(
+        {"total_price": 7_175_000, "money_to_collect": 5_705_100}
+    ) == 5_705_100
+    assert service._extract_order_total_minor({"total_price": 7_175_000}) == 7_175_000
+
+
 def test_pnl_prefers_live_reconcile_session_history(tmp_path: Path) -> None:
     settings = _dummy_settings(tmp_path, report_thb_to_vnd_rate=770.0)
     service = WebReportService(

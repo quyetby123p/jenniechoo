@@ -2510,7 +2510,16 @@ class WebReportService:
         return not is_waiting and not is_returning
 
     def _extract_order_total_minor(self, order: dict[str, Any]) -> int:
-        for key in ("total_price", "total", "amount_total"):
+        # Pancake's sales report calls the net-after-discount value "Doanh thu".
+        # Prefer that value over gross ``total_price`` so the dashboard matches
+        # the highlighted Pancake metric instead of the gross order amount.
+        for key in (
+            "total_price_after_sub_discount",
+            "money_to_collect",
+            "total_price",
+            "total",
+            "amount_total",
+        ):
             value = order.get(key)
             if value is None:
                 continue
