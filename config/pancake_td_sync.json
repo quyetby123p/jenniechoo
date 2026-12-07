@@ -37,6 +37,8 @@
       "variation_info.product_id",
       "variation_info.sku",
       "variation_info.code",
+      "variation_info.display_id",
+      "variation_info.product_display_id",
       "sku",
       "code"
     ],
