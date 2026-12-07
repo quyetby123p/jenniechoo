@@ -1307,6 +1307,41 @@ def test_web_storefront_ap_dung_25_ca_voi_ma_sale_cu():
     assert payload["items"][0]["discount_each_product"] == 40000
 
 
+def test_web_storefront_giu_dung_gia_tung_dong_theo_sheet():
+    """Giá từng dòng trong Sheet không bị phân bổ lại theo tỷ trọng."""
+    header = [
+        "Nguồn", "SKU Code", "Mã SP", "Màu", "Size", "Số lượng",
+        "Unit price", "Order value", "Tên người nhận", "SĐT", "Địa chỉ",
+    ]
+    row = [
+        "https://th.jcdejc.com/", "JC-A-260, JC-A-250", "JC-A-260", "Kem", "S", "1",
+        "1650", "4150", "Somchai", "0812345678", "Bangkok test address",
+    ]
+    detail = [
+        "https://th.jcdejc.com/?jcpost=1", "", "JC-A-250", "Đen", "S", "1",
+        "2500", "", "", "", "",
+    ]
+    bridge, _, _ = build_bridge([header, row, detail])
+    bridge.config.sku_map_path = "pancake:catalog"
+    bridge._pancake_catalog = {
+        "JC-A-260": [{
+            "variation_id": "a260-kem-s", "variation_sku": "JC-A-260-KEM-S",
+            "size": "S", "field_values": ["Kem", "S"], "retail_price": 190000,
+        }],
+        "JC-A-250": [{
+            "variation_id": "a250-den-s", "variation_sku": "JC-A-250-DEN-S",
+            "size": "S", "field_values": ["Đen", "S"], "retail_price": 250000,
+        }],
+    }
+
+    payload = bridge.build_order_payload(row, header, bundle_rows=[detail])
+
+    assert payload["total_price"] == 415000
+    assert payload["total_discount"] == 25000
+    assert [item.get("discount_each_product", 0) for item in payload["items"]] == [25000, 0]
+    assert all("web_unit_price" not in item["variation_info"] for item in payload["items"])
+
+
 def test_khuyen_mai_duoc_gan_vao_tung_dong_hang_de_pancake_tinh_dung():
     """Pancake cần discount_each_product để áp dụng giảm giá thực tế."""
     payload = priced_payload(**{"Order value": "2338"})

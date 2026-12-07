@@ -44,12 +44,11 @@ COL_SYNC_STATUS = "Sync status"
 SKIP_PREFIX = "BỎ QUA"
 HANOI_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
-# Giá SALE legacy của storefront/landing cũ: tính theo từng sản phẩm, giảm 15%.
-# Riêng storefront JC hiện tại có chương trình giảm toàn site; mức mới được
-# áp dụng theo nguồn đơn ở WEB_SALE_PERCENT bên dưới để không ảnh hưởng nguồn
-# Dropo/VAYXA khác.
+# Giá SALE legacy của các nguồn Dropo/VAYXA cũ: tính theo từng sản phẩm,
+# giảm 15%. Storefront JC hiện tại đã trả về giá gốc nên không được tự áp sale
+# khi link đơn sang Pancake.
 SALE_PERCENT = 15
-WEB_SALE_PERCENT = 25
+WEB_SALE_PERCENT = 0
 SALE_PRODUCT_CODES = frozenset({
     "JC-A-146", "JC-A-158", "JC-Q-158",
     "JC-V-145", "JC-V-123", "JC-V-236",
@@ -600,6 +599,56 @@ class DropoPancakeBridge:
             }
             if retail > 0:
                 item["variation_info"]["retail_price"] = retail
+            # The Sheet is the source of truth for the amount the customer
+            # actually saw on the storefront.  Keep the per-line web price
+            # temporarily so build_order_payload can send Pancake an exact
+            # item discount instead of proportionally redistributing the
+            # order-level difference across variants.
+            sheet_price_raw = ""
+            for price_name in (
+                "Unit price",
+                "unit_price",
+                "Đơn giá",
+                "Gia don",
+                "Giá",
+                "Giá bán",
+                "price",
+            ):
+                candidate_price = detail_get(price_name)
+                if str(candidate_price or "").strip():
+                    sheet_price_raw = candidate_price
+                    break
+            if not sheet_price_raw:
+                for price_name in (
+                    f"unit_price{index}",
+                    f"gia{index}",
+                    f"Giá {index}",
+                    f"Đơn giá {index}",
+                ):
+                    candidate_price = get(price_name)
+                    if str(candidate_price or "").strip():
+                        sheet_price_raw = candidate_price
+                        break
+            if not sheet_price_raw and len(codes) == 1:
+                for price_name in (
+                    "Unit price",
+                    "unit_price",
+                    "Đơn giá",
+                    "Gia don",
+                    "Giá",
+                    "Giá bán",
+                    "price",
+                ):
+                    candidate_price = get(price_name)
+                    if str(candidate_price or "").strip():
+                        sheet_price_raw = candidate_price
+                        break
+            sheet_price_minor = self._to_minor(
+                sheet_price_raw,
+                self.config.price_scale if self.config.price_scale > 0 else 1,
+            )
+            if sheet_price_minor > 0:
+                item["variation_info"]["web_unit_price"] = sheet_price_minor
             items.append(item)
         return items
 
@@ -797,7 +846,13 @@ class DropoPancakeBridge:
             if retail_minor <= 0 or quantity <= 0:
                 continue
             sale_unit = 0
-            if self._item_product_code(item) in SALE_PRODUCT_CODES:
+            web_unit_price = self._to_int(info.get("web_unit_price"))
+            if web_unit_price > 0 and web_unit_price <= retail_minor:
+                # Exact Sheet line price wins over the legacy sale fallback.
+                # Pancake receives the difference per unit, preserving the
+                # selected color/size line price without rounding drift.
+                sale_unit = retail_minor - web_unit_price
+            elif self._item_product_code(item) in SALE_PRODUCT_CODES:
                 sale_unit = (retail_minor // 100) * SALE_PERCENT // 100 * 100
             sale_line = min(retail_minor * quantity, sale_unit * quantity)
             sale_total += sale_line
@@ -965,18 +1020,36 @@ class DropoPancakeBridge:
             for i in items
         )
         if is_web_storefront:
-            # The independent JC storefront now applies 25% to every product.
-            # Derive the Dropo/Pancake discount from the catalog retail price,
-            # not from a potentially stale Sheet total, so COD and POS always
-            # receive the same amount the customer saw online.
-            total_discount = self._percent_discount_minor(items, WEB_SALE_PERCENT)
+            # The Sheet total is the source of truth for the price the
+            # customer actually saw. Preserve a historical web sale only when
+            # that total is below the catalog subtotal; full-price web orders
+            # therefore arrive in Pancake without a stale forced discount.
+            web_prices = [
+                self._to_int(i.get("variation_info", {}).get("web_unit_price"))
+                for i in items
+            ]
+            if web_prices and all(price > 0 for price in web_prices):
+                sheet_total = sum(
+                    price * self._to_int(item.get("quantity"))
+                    for price, item in zip(web_prices, items)
+                )
+                total_discount = max(0, subtotal - sheet_total)
+                total_minor = sheet_total
+            else:
+                total_discount = (
+                    subtotal - total_minor
+                    if subtotal > 0 and 0 < total_minor < subtotal
+                    else 0
+                )
         else:
             total_discount = self._order_discount_minor(items, total_minor)
         self._apply_item_discounts(
             items,
             total_discount,
-            fixed_percent=WEB_SALE_PERCENT if is_web_storefront else None,
+            fixed_percent=None,
         )
+        for item in items:
+            (item.get("variation_info") or {}).pop("web_unit_price", None)
         # Nếu landing cũ chưa biết SALE hoặc khách sửa tổng tiền, vẫn ép giá
         # phải thu về đúng mức giảm tối thiểu của các mã SALE.
         effective_total = total_minor
@@ -1875,8 +1948,15 @@ class DropoPancakeBridge:
 
     @staticmethod
     def _norm_geo_match(value: Any) -> str:
-        """Chuẩn hóa tên địa danh nhưng giữ chữ Thái để còn match được."""
-        text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+        """Chuẩn hóa tên địa danh nhưng giữ chữ Thái để còn match được.
+
+        Một số form/mobile keyboard trả về các ký tự Thái cổ thay cho ký tự
+        chuẩn (ví dụ หนอฃแขม thay vì หนองแขม). Chuẩn hóa hai biến thể này
+        trước khi đối chiếu geo để không bỏ qua đơn hợp lệ chỉ vì lỗi ký tự
+        trong địa chỉ tự do.
+        """
+        text = str(value or "").replace("ฃ", "ง").replace("ฅ", "ค")
+        text = unicodedata.normalize("NFKC", text).casefold()
         return "".join(ch for ch in text if ch.isalnum())
 
     @classmethod

@@ -28,6 +28,12 @@ class ReconcileCodSheetService:
         "Ngày đối soát",
         "Trạng thái",
     ]
+    # The live workbook uses a more specific label for the user-maintained
+    # cost column. It is still column G and must never be overwritten.
+    _PRODUCT_COST_HEADERS = {
+        "Giá vốn",
+        "Giá vốn BQ theo mã rút gọn",
+    }
     _PRODUCT_PRICE_HEADER = "Giá bán"
 
     def __init__(self, settings: Settings, logger: logging.Logger) -> None:
@@ -931,7 +937,11 @@ class ReconcileCodSheetService:
             )
             return
         normalized = [str(value or "").strip() for value in current[: len(self._PRODUCT_HEADERS)]]
-        if normalized != self._PRODUCT_HEADERS:
+        expected_prefix = list(self._PRODUCT_HEADERS)
+        cost_header = normalized[6] if len(normalized) > 6 else ""
+        if cost_header in self._PRODUCT_COST_HEADERS:
+            expected_prefix[6] = cost_header
+        if normalized != expected_prefix:
             raise RuntimeError(
                 f"Tab {sheet_title} có tiêu đề không đúng; không ghi để tránh lệch cột."
             )
@@ -1958,7 +1968,14 @@ class ReconcileCodSheetService:
         normalized = re.sub(r"\s+", " ", normalized).strip()
         if normalized in {"success", "giao hang thanh cong", "giao thanh cong", "da giao hang"}:
             return "Giao hàng thành công"
-        if normalized in {"returned", "da hoan hang", "hoan hang thanh cong", "da tra hang"}:
+        if normalized in {
+            "returned",
+            "being_returned",
+            "being returned",
+            "da hoan hang",
+            "hoan hang thanh cong",
+            "da tra hang",
+        }:
             return "Hoàn hàng thành công"
         if normalized in {"returning", "dang hoan hang", "dang tra hang"}:
             return "Đang hoàn hàng"
