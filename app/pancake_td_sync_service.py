@@ -1336,7 +1336,14 @@ class PancakeToThaiDuongSyncService:
         price_paths = self._as_list(pancake_cfg.get("item_price_paths"))
         name_paths = self._as_list(pancake_cfg.get("item_name_paths"))
         if not code_paths:
-            code_paths = ["variation_info.sku", "variation_info.code", "sku", "code"]
+            code_paths = [
+                "variation_info.sku",
+                "variation_info.code",
+                "variation_info.display_id",
+                "variation_info.product_display_id",
+                "sku",
+                "code",
+            ]
         if not color_paths:
             color_paths = ["variation_info.color", "color", "variant.color"]
         if not qty_paths:
@@ -2365,7 +2372,17 @@ class PancakeToThaiDuongSyncService:
         updated_paths = ["updated_at", "updatedAt", "last_update_status_at", "inserted_at", "created_at", "createdAt"]
 
         if not code_paths:
-            code_paths = ["variation_info.custom_id", "variation_info.id", "variation_info.product_id", "sku", "code"]
+            code_paths = [
+                "variation_info.custom_id",
+                "variation_info.id",
+                "variation_info.product_id",
+                "variation_info.sku",
+                "variation_info.code",
+                "variation_info.display_id",
+                "variation_info.product_display_id",
+                "sku",
+                "code",
+            ]
         if not qty_paths:
             qty_paths = ["quantity", "qty"]
         if not item_paths:
@@ -2444,6 +2461,8 @@ class PancakeToThaiDuongSyncService:
                     "variation_info.product_id",
                     "variation_info.sku",
                     "variation_info.code",
+                    "variation_info.display_id",
+                    "variation_info.product_display_id",
                     "sku",
                     "code",
                 ],
