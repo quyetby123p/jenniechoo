@@ -3,7 +3,7 @@
     "cursor_overlap_seconds": 120,
     "state_retention_days": 60,
     "max_lookback_hours": 24,
-    "manual_order_lookup_hours": 720,
+    "manual_order_lookup_hours": 8760,
     "today_only_local": true,
     "auth_error_pause_minutes": 20,
     "failed_order_retry_minutes": 5,
@@ -23,18 +23,15 @@
     "pancake_fetch_error_notify_cooldown_minutes": 15
   },
   "pancake": {
-    "detail_fetch": {
-      "enabled": true
-    },
     "order_id_paths": ["id"],
     "order_code_paths": ["custom_id", "display_id", "code"],
     "order_created_ts_paths": ["inserted_at_timestamp", "created_at_timestamp"],
     "order_created_at_paths": ["inserted_at", "created_at", "createdAt", "updated_at"],
     "items_paths": ["items[]"],
     "item_code_paths": [
+      "variation_info.product_id",
       "variation_info.custom_id",
       "variation_info.id",
-      "variation_info.product_id",
       "variation_info.sku",
       "variation_info.code",
       "variation_info.display_id",
@@ -46,7 +43,10 @@
     "item_quantity_paths": ["quantity", "qty"],
     "item_price_paths": ["variation_info.retail_price", "price", "sale_price"],
     "item_name_paths": ["variation_info.name", "name", "product_name"],
-    "payment_method_paths": ["payment_method", "paymentType", "payment.type"],
+    "payment_method_paths": ["payment_method", "paymentType", "payment.type", "paymentMethod"],
+    "paid_status_paths": ["payment_status", "paymentStatus", "payment.status", "payment.payment_status", "payment.paymentStatus"],
+    "charged_by_card_paths": ["charged_by_card", "chargedByCard", "payment.charged_by_card", "payment.chargedByCard"],
+    "payment_note_paths": ["note", "note_internal", "internal_note", "noteInternal"],
     "transferred_amount_paths": ["transferred_amount", "transfer_money", "paid_amount", "codTransferred", "payment.transferred_amount"],
     "deposit_amount_paths": ["deposit_amount", "deposit", "codTransferred", "payment.deposit_amount"],
     "exchange_original_amount_paths": [
@@ -65,7 +65,13 @@
       "order_returned",
       "order_returned.order_id_to_returned"
     ],
-    "total_amount_paths": ["total_price", "total", "cod"],
+    "total_amount_paths": [
+      "money_to_collect",
+      "total_price_after_sub_discount",
+      "cod",
+      "total_price",
+      "total"
+    ],
     "money_minor_unit_factor": 100,
     "payment_method_transfer_keywords": [
       "transfer",
@@ -75,6 +81,51 @@
     ],
     "payment_method_deposit_keywords": ["coc", "deposit"],
     "payment_method_cod_keywords": ["cod", "thu ho", "cash on delivery"],
+    "paid_status_values": ["paid", "completed", "success", "da thanh toan"],
+    "online_payment_method_keywords": ["paypal", "online", "online card", "online_card", "thanh toan online", "card", "paid"],
+    "detail_fetch": {
+      "enabled": true
+    },
+    "dropo_landing_rule": {
+      "enabled": true,
+      "note_paths": ["note", "note_internal", "internal_note", "noteInternal"],
+      "source_paths": [
+        "ads_source",
+        "adsSource",
+        "source",
+        "source_name",
+        "sourceName",
+        "order_source",
+        "orderSource",
+        "landing_url",
+        "source_url",
+        "url"
+      ],
+      "source_markers": ["Dropo landing", "Dropo", "jcdejc.com", "vayxath.com", "dropo.io"],
+      "order_status_value": "DRAFT",
+      "need_sale_value": true,
+      "config_fee_value": 1
+    },
+    "auto_confirm_after_stock": {
+      "enabled": true,
+      "from_status": 17,
+      "target_status": 1,
+      "update_endpoint": {
+        "method": "PUT",
+        "path": "/shops/{shop_id}/orders/{order_id}",
+        "status_field": "status",
+        "verify_after_update": true,
+        "extra_payload": {}
+      }
+    },
+    "cancel_status_sync": {
+      "enabled": true,
+      "watch_enabled": true,
+      "watch_batch_size": 25,
+      "status_paths": ["status"],
+      "cancelled_statuses": [6],
+      "detail_endpoint": "/shops/{shop_id}/orders/{order_id}"
+    },
     "print_note_sync": {
       "enabled": true,
       "template": "{thai_duong_order_uid}",
@@ -105,6 +156,10 @@
     }
   },
   "thai_duong": {
+    "sku_catalog": {
+      "enabled": false,
+      "mapping_path": "config/thai_sku_mapping.json"
+    },
     "product_endpoint": {
       "base_url_env": "THAI_DUONG_API_BASE_URL",
       "token_env": "THAI_DUONG_API_TOKEN",
@@ -159,12 +214,10 @@
     },
     "order_update_endpoint": {
       "base_url_env": "THAI_DUONG_API_BASE_URL",
-      "token_env": "THAI_DUONG_API_TOKEN",
-      "token_header": "Authorization",
-      "token_prefix": "Bearer ",
       "method": "PUT",
       "path": "/api/v1/orders/{order_id}",
-      "use_session_login": false
+      "use_session_login": true,
+      "login_path": "/api/v1/auth/login"
     },
     "sale_status_sync": {
       "enabled": true,
@@ -176,6 +229,8 @@
       "order_confirm_status_value": "",
       "need_sale_field": "isNeedSale",
       "need_sale_value": false,
+      "config_fee_field": "configFee",
+      "config_fee_value": 0,
       "update_endpoint": {
         "base_url_env": "THAI_DUONG_API_BASE_URL",
         "method": "PUT",
@@ -184,9 +239,54 @@
         "login_path": "/api/v1/auth/login"
       }
     },
+    "cancel_status_sync": {
+      "enabled": true,
+      "order_id_paths": ["id", "data.id", "data.data.id", "data.order.id", "result.id"],
+      "order_status_paths": ["orderStatus", "status", "data.orderStatus", "data.status"],
+      "order_status_field": "orderStatus",
+      "intermediate_status": "DRAFT",
+      "cancelled_status": "CANCEL",
+      "already_cancelled_values": ["CANCEL", "CANCELED", "CANCELLED"],
+      "update_endpoint": {
+        "base_url_env": "THAI_DUONG_API_BASE_URL",
+        "method": "PUT",
+        "path": "/api/v1/orders/update-status-order/{order_id}",
+        "use_session_login": true,
+        "login_path": "/api/v1/auth/login"
+      }
+    },
+    "payment_sync": {
+      "enabled": true,
+      "post_create_enabled": true,
+      "include_products": true,
+      "update_endpoint": {
+        "base_url_env": "THAI_DUONG_API_BASE_URL",
+        "method": "PUT",
+        "path": "/api/v1/orders/{order_id}",
+        "use_session_login": true,
+        "login_path": "/api/v1/auth/login"
+      }
+    },
+    "order_content_sync": {
+      "enabled": true,
+      "products_path": "products",
+      "remote_products_path": "products",
+      "item_payload_keys": {
+        "sku": "sku",
+        "quantity": "quantity"
+      },
+      "update_endpoint": {
+        "base_url_env": "THAI_DUONG_API_BASE_URL",
+        "method": "PUT",
+        "path": "/api/v1/orders/{order_id}",
+        "use_session_login": true,
+        "login_path": "/api/v1/auth/login"
+      }
+    },
     "reference_filter_field": "",
     "order_reference_paths": ["orderUID", "pancakeOrderId", "referenceCode", "reference", "note"],
     "order_lookup_filters": {},
+    "locked_edit_statuses": ["SALE_CONFIRM", "REJECT", "CANCEL", "CANCELED", "CANCELLED"],
     "product_mapping": {
       "product_code_paths": ["sku", "code", "name", "productName", "product.productName"],
       "product_color_paths": ["color", "colorName"],
@@ -207,10 +307,9 @@
       "cod_amount_path": "cod",
       "need_sale_confirm_path": "isNeedSale",
       "need_sale_confirm_value": false,
-      "dropo_need_sale_confirm_value": true,
+      "config_fee_path": "configFee",
       "order_status_path": "orderStatus",
       "order_status_value": "SALE_CONFIRM",
-      "dropo_order_status_value": "DRAFT",
       "items_path": "products",
       "note_path": "note",
       "copy_from_order": {
