@@ -257,6 +257,7 @@
     },
     "payment_sync": {
       "enabled": true,
+      "post_create_enabled": true,
       "include_products": true,
       "update_endpoint": {
         "base_url_env": "THAI_DUONG_API_BASE_URL",

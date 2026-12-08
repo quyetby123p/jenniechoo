@@ -606,6 +606,20 @@ class PancakeToThaiDuongSyncService:
                 )
                 continue
 
+            # The create endpoint can recalculate COD from the catalog price,
+            # ignoring Pancake's discounted total. Re-apply the authoritative
+            # Pancake payment immediately while the new order is still editable.
+            payment_sync_cfg = self._resolve_payment_sync_cfg(cfg)
+            if payment_sync_cfg.get("post_create_enabled"):
+                self._sync_existing_order_payment_if_changed(
+                    order=order,
+                    order_id=order_id,
+                    order_code=order_code,
+                    cfg=cfg,
+                    payment_fingerprint_store=payment_fingerprint_store,
+                    payment_error_store=payment_error_store,
+                    summary=summary,
+                )
             self._sync_sale_status_to_thai_duong(
                 order=order,
                 order_id=order_id,
@@ -1112,6 +1126,17 @@ class PancakeToThaiDuongSyncService:
             payment_error_store.pop(order_id, None)
             summary["payment_synced"] = self._to_int(summary.get("payment_synced")) + 1
         except Exception as exc:  # noqa: BLE001
+            if self._is_permission_error(exc):
+                # A locked/owned Thai Duong order cannot be repaired by this
+                # token. Mark this payment version handled so later polls do
+                # not retry or notify forever, and never create a duplicate.
+                payment_fingerprint_store[order_id] = fingerprint
+                summary["payment_skipped"] = self._to_int(summary.get("payment_skipped")) + 1
+                self.logger.info(
+                    "Bo qua cap nhat thanh toan don %s do Thái Dương từ chối quyền sửa.",
+                    order_code or order_id,
+                )
+                return
             self._record_payment_sync_error(
                 order_id=order_id,
                 error=f"Cập nhật thanh toán Thái Dương lỗi cho đơn {order_code or order_id}: {exc}",
@@ -1279,6 +1304,16 @@ class PancakeToThaiDuongSyncService:
             content_error_store.pop(order_id, None)
             summary["products_synced"] = self._to_int(summary.get("products_synced")) + 1
         except Exception as exc:  # noqa: BLE001
+            if self._is_permission_error(exc):
+                # Keep this product version handled when Thai Duong has locked
+                # the order for this token; do not retry or create a duplicate.
+                content_fingerprint_store[order_id] = fingerprint
+                summary["products_skipped"] = self._to_int(summary.get("products_skipped")) + 1
+                self.logger.info(
+                    "Bo qua cap nhat san pham don %s do Thái Dương từ chối quyền sửa.",
+                    order_code or order_id,
+                )
+                return
             self._record_product_sync_error(
                 order_id=order_id,
                 error=f"Cập nhật sản phẩm Thái Dương lỗi cho đơn {order_code or order_id}: {exc}",
@@ -1395,6 +1430,7 @@ class PancakeToThaiDuongSyncService:
             endpoint = {}
         return {
             "enabled": bool(raw.get("enabled", True)),
+            "post_create_enabled": bool(raw.get("post_create_enabled", False)),
             "include_products": bool(raw.get("include_products", False)),
             "update_endpoint": {
                 "base_url_env": str(endpoint.get("base_url_env", "THAI_DUONG_API_BASE_URL")).strip()
@@ -4063,6 +4099,7 @@ class PancakeToThaiDuongSyncService:
                 },
                 "payment_sync": {
                     "enabled": True,
+                    "post_create_enabled": False,
                     "include_products": False,
                     "update_endpoint": {
                         "base_url_env": "THAI_DUONG_API_BASE_URL",
@@ -4192,6 +4229,21 @@ class PancakeToThaiDuongSyncService:
         folded = unicodedata.normalize("NFD", str(value or "").lower())
         no_accents = "".join(ch for ch in folded if unicodedata.category(ch) != "Mn").replace("đ", "d")
         return re.sub(r"[\s\-_]+", "", no_accents).strip()
+
+    @staticmethod
+    def _is_permission_error(error: Exception) -> bool:
+        text = str(error or "").casefold()
+        return any(
+            marker in text
+            for marker in (
+                "do not have permission",
+                "permission to update",
+                "không có quyền",
+                "khong co quyen",
+                "forbidden",
+                '"status":403',
+            )
+        )
 
     @staticmethod
     def _is_sku_not_found_map_error(error: Exception) -> bool:

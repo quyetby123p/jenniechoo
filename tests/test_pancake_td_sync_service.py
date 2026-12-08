@@ -234,7 +234,9 @@ def _write_basic_sync_config(settings: Settings, **override: dict) -> None:
     payload = {
         "poll": {
             "cursor_overlap_seconds": 120,
-            "state_retention_days": 60,
+            # Keep fixture state valid across calendar years; production
+            # retention is configured separately in config/pancake_td_sync.json.
+            "state_retention_days": 3650,
             "max_lookback_hours": 0,
             "today_only_local": False,
             "auth_error_pause_minutes": 20,
@@ -457,6 +459,140 @@ def _enable_payment_product_payload(settings: Settings) -> None:
     payment_cfg["include_products"] = True
     thai_duong_cfg["payment_sync"] = payment_cfg
     dump_json(settings.pancake_td_sync_config_path, cfg)
+
+
+def _enable_post_create_payment_sync(settings: Settings) -> None:
+    cfg = load_json(settings.pancake_td_sync_config_path)
+    if not isinstance(cfg, dict):
+        cfg = {}
+    thai_duong_cfg = cfg.get("thai_duong", {})
+    if not isinstance(thai_duong_cfg, dict):
+        thai_duong_cfg = {}
+        cfg["thai_duong"] = thai_duong_cfg
+    payment_cfg = thai_duong_cfg.get("payment_sync", {})
+    if not isinstance(payment_cfg, dict):
+        payment_cfg = {}
+    payment_cfg["post_create_enabled"] = True
+    payment_cfg["include_products"] = True
+    thai_duong_cfg["payment_sync"] = payment_cfg
+    pancake_cfg = cfg.get("pancake", {})
+    if not isinstance(pancake_cfg, dict):
+        pancake_cfg = {}
+        cfg["pancake"] = pancake_cfg
+    pancake_cfg["total_amount_paths"] = ["money_to_collect", "total_price"]
+    dump_json(settings.pancake_td_sync_config_path, cfg)
+
+
+def test_new_order_reapplies_pancake_discounted_total_after_create(tmp_path: Path) -> None:
+    settings = _dummy_settings(tmp_path)
+    _write_basic_sync_config(settings)
+    _enable_post_create_payment_sync(settings)
+    pancake = FakePancakeClient(
+        [
+            {
+                "id": "pc_discounted_new",
+                "custom_id": "JC261207-160332",
+                "inserted_at_timestamp": 1_796_000_000,
+                "payment_method": "cod",
+                "total_price": 365000,
+                "money_to_collect": 273800,
+                "items": [
+                    {
+                        "quantity": 1,
+                        "variation_info": {
+                            "sku": "SP-01",
+                            "color": "kem",
+                            "retail_price": 365000,
+                        },
+                    }
+                ],
+            }
+        ]
+    )
+    thai_duong = FakeThaiDuongClient(
+        product_rows=[{"id": 1, "sku": "SP01", "color": "trắng", "name": "P1"}],
+        lookup_miss_counts={"JC261207-160332": 1},
+        lookup_rows_by_reference={
+            "JC261207-160332": [
+                {
+                    "id": "td_discounted_new",
+                    "orderUID": "THA356_20261207_3",
+                    "pancakeOrderId": "pc_discounted_new",
+                    "orderStatus": "DRAFT",
+                    "paymentType": "COD",
+                    "cod": 3650,
+                    "codTransferred": 0,
+                    "products": [{"sku": "SP01", "quantity": 1}],
+                }
+            ]
+        },
+    )
+
+    service = PancakeToThaiDuongSyncService(settings, logging.getLogger("test"), pancake, thai_duong)
+    report = service.sync_once()
+
+    assert report["created"] == 1
+    assert report["payment_synced"] == 1
+    assert thai_duong.field_update_calls[0]["payload"] == {
+        "paymentType": "COD",
+        "codTransferred": 0,
+        "cod": 2738,
+        "products": [{"sku": "SP01", "quantity": 1}],
+    }
+
+
+def test_permission_denied_payment_update_is_skipped_once(tmp_path: Path) -> None:
+    settings = _dummy_settings(tmp_path)
+    _write_basic_sync_config(settings)
+    pancake = FakePancakeClient([])
+    thai_duong = FakeThaiDuongClient(
+        field_update_error=RuntimeError(
+            '{"status":400,"errors":"You do not have permission to update order"}'
+        ),
+        lookup_rows_by_reference={
+            "JCTLOCKED": [
+                {
+                    "id": "td_locked",
+                    "orderUID": "THA356_LOCKED",
+                    "pancakeOrderId": "pc_locked",
+                    "orderStatus": "SALE_CONFIRM",
+                    "paymentType": "COD",
+                    "cod": 1000,
+                    "codTransferred": 0,
+                }
+            ]
+        },
+    )
+    service = PancakeToThaiDuongSyncService(settings, logging.getLogger("test"), pancake, thai_duong)
+    cfg = service._load_sync_config()
+    payment_fingerprints: dict[str, Any] = {}
+    payment_errors: dict[str, Any] = {}
+    first = {"payment_skipped": 0, "payment_failed": 0, "skipped_repeated_error": 0, "errors": []}
+    service._sync_existing_order_payment_if_changed(
+        order={"payment_method": "cod", "total_price": 100000},
+        order_id="pc_locked",
+        order_code="JCTLOCKED",
+        cfg=cfg,
+        payment_fingerprint_store=payment_fingerprints,
+        payment_error_store=payment_errors,
+        summary=first,
+    )
+    second = {"payment_skipped": 0, "payment_failed": 0, "skipped_repeated_error": 0, "errors": []}
+    service._sync_existing_order_payment_if_changed(
+        order={"payment_method": "cod", "total_price": 100000},
+        order_id="pc_locked",
+        order_code="JCTLOCKED",
+        cfg=cfg,
+        payment_fingerprint_store=payment_fingerprints,
+        payment_error_store=payment_errors,
+        summary=second,
+    )
+
+    assert first["payment_skipped"] == 1
+    assert first["payment_failed"] == 0
+    assert first["errors"] == []
+    assert second["payment_skipped"] == 1
+    assert thai_duong.field_update_calls == []
 
 
 def test_sync_transfer_order_sets_transfer_and_full_cod(tmp_path: Path) -> None:
