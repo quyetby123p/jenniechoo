@@ -392,7 +392,13 @@ class WebReportService:
                 fallback_ref=order_ref,
                 fallback_index=order_index,
             )
-            is_new_revenue_order = is_revenue_eligible and revenue_order_key not in revenue_order_keys
+            # Pancake's revenue KPI does not count confirmed rows with no
+            # collectible amount (for example prepaid/free orders with cod=0).
+            is_new_revenue_order = (
+                is_revenue_eligible
+                and order_total_minor > 0
+                and revenue_order_key not in revenue_order_keys
+            )
             if is_new_revenue_order:
                 revenue_order_keys.add(revenue_order_key)
                 confirmed_order_count += 1
@@ -2510,12 +2516,14 @@ class WebReportService:
         return not is_waiting and not is_returning
 
     def _extract_order_total_minor(self, order: dict[str, Any]) -> int:
-        # Pancake's sales report calls the net-after-discount value "Doanh thu".
-        # Prefer that value over gross ``total_price`` so the dashboard matches
-        # the highlighted Pancake metric instead of the gross order amount.
+        # Pancake's highlighted "Doanh thu" metric is the amount to collect
+        # (COD), not the order's gross or discounted sales value. This also
+        # excludes confirmed orders whose COD is zero, matching Pancake's
+        # revenue/order-count KPI.
         for key in (
-            "total_price_after_sub_discount",
+            "cod",
             "money_to_collect",
+            "total_price_after_sub_discount",
             "total_price",
             "total",
             "amount_total",

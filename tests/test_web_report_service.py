@@ -811,7 +811,7 @@ def test_pnl_includes_doi_soat_fees_and_fixed_operating_costs(tmp_path: Path) ->
     assert pnl["pnl_vnd"] == -17_683_200
 
 
-def test_order_revenue_uses_pancake_net_revenue_field(tmp_path: Path) -> None:
+def test_order_revenue_uses_pancake_cod_revenue_field(tmp_path: Path) -> None:
     service = WebReportService(
         settings=_dummy_settings(tmp_path),
         logger=logging.getLogger("test"),
@@ -824,12 +824,51 @@ def test_order_revenue_uses_pancake_net_revenue_field(tmp_path: Path) -> None:
             "total_price": 7_175_000,
             "total_price_after_sub_discount": 5_705_100,
             "money_to_collect": 5_705_100,
+            "cod": 5_705_100,
         }
     ) == 5_705_100
+    assert service._extract_order_total_minor(
+        {
+            "total_price": 7_175_000,
+            "total_price_after_sub_discount": 5_705_100,
+            "cod": 0,
+            "money_to_collect": 0,
+        }
+    ) == 0
     assert service._extract_order_total_minor(
         {"total_price": 7_175_000, "money_to_collect": 5_705_100}
     ) == 5_705_100
     assert service._extract_order_total_minor({"total_price": 7_175_000}) == 7_175_000
+
+
+def test_zero_cod_order_is_not_counted_as_pancake_revenue(tmp_path: Path) -> None:
+    service = WebReportService(
+        settings=_dummy_settings(tmp_path),
+        logger=logging.getLogger("test"),
+        pancake_client=_FakePancakeClient(
+            [
+                {
+                    "display_id": "JC-COD-0",
+                    "status": 1,
+                    "inserted_at": "2026-09-09T02:12:45",
+                    "total_price": 250_000,
+                    "total_price_after_sub_discount": 250_000,
+                    "cod": 0,
+                    "money_to_collect": 0,
+                    "status_history": [
+                        {"status": 0, "updated_at": "2026-09-09T02:12:45"},
+                        {"status": 1, "updated_at": "2026-09-09T02:13:00"},
+                    ],
+                    "items": [],
+                }
+            ]
+        ),
+    )
+
+    snapshot = service.get_snapshot(date(2026, 9, 9))
+
+    assert snapshot["metrics"]["closed_orders"] == 0
+    assert snapshot["metrics"]["revenue_total_minor"] == 0
 
 
 def test_pnl_prefers_live_reconcile_session_history(tmp_path: Path) -> None:
