@@ -1953,11 +1953,21 @@ class DropoPancakeBridge:
         Một số form/mobile keyboard trả về các ký tự Thái cổ thay cho ký tự
         chuẩn (ví dụ หนอฃแขม thay vì หนองแขม). Chuẩn hóa hai biến thể này
         trước khi đối chiếu geo để không bỏ qua đơn hợp lệ chỉ vì lỗi ký tự
-        trong địa chỉ tự do.
+        trong địa chỉ tự do. Với địa chỉ tiếng Anh, checkout có thể gửi cách
+        viết rút gọn/không dấu cách như ``Klongtoey Nu`` trong khi catalog
+        Pancake dùng ``Khlong Toei Nuea``; đưa hai cách viết này về cùng một
+        khóa để không chặn đơn hợp lệ ở bước map phường/xã.
         """
         text = str(value or "").replace("ฃ", "ง").replace("ฅ", "ค")
         text = unicodedata.normalize("NFKC", text).casefold()
-        return "".join(ch for ch in text if ch.isalnum())
+        normalized = "".join(ch for ch in text if ch.isalnum())
+        # Common legacy romanization from JC checkout / Thai address forms:
+        # ``Klongtoey Nu`` / ``Klong Toei Nua`` == ``Khlong Toei Nuea``.
+        # Keep this deliberately narrow so unrelated place names are not
+        # silently rewritten.
+        normalized = normalized.replace("klongtoey", "khlongtoei")
+        normalized = re.sub(r"(khlongtoei)(?:nu|nua)$", r"\1nuea", normalized)
+        return normalized
 
     @classmethod
     def _choose_jennie_variation(

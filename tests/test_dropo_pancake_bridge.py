@@ -700,6 +700,24 @@ def test_geo_match_nhan_alias_phuong_xa_va_zip_dang_chuoi():
     assert chosen["id"] == "คลองสอง"
 
 
+def test_geo_match_legacy_english_romanization_for_khlong_toei_nuea():
+    bridge, _, _ = build_bridge([HEADER])
+    rows = [
+        {"id": "khlong-toei-nuea", "name": "คลองเตยเหนือ/ Khlong Toei Nuea", "postal_code": [10110]},
+        {"id": "khlong-tan-nuea", "name": "คลองตันเหนือ/ Khlong Tan Nuea", "postal_code": [10110]},
+    ]
+
+    chosen = bridge._choose_geo_row(
+        rows,
+        "Klongtoey Nu",
+        bridge._norm_geo_match("333/306 ตำบล/แขวง Klongtoey Nu อำเภอ/เขต Wattana กรุงเทพมหานคร"),
+        postcode="10110",
+        administrative_markers=("แขวง", "ตำบล", "ต.", "khwaeng", "tambon", "subdistrict"),
+    )
+
+    assert chosen["id"] == "khlong-toei-nuea"
+
+
 # ───────────────────────────── build_payload ─────────────────────────────
 
 
