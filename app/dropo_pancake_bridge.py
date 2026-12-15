@@ -2031,6 +2031,8 @@ class DropoPancakeBridge:
         normalized = re.sub(r"(khlongtoei)(?:nu|nua)$", r"\1nuea", normalized)
         # Common English spellings used by the checkout and Pancake geo
         # catalog are equivalent for these Bangkok locations.
+        normalized = normalized.replace("วัฒนา", "watthana")
+        normalized = normalized.replace("คลองตันเหนือ", "khlongtannuea")
         normalized = normalized.replace("wattana", "watthana")
         normalized = normalized.replace("klongtan", "khlongtan")
         normalized = re.sub(r"(khlongtan)(?:nu|nua)$", r"\1nuea", normalized)

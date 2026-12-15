@@ -211,8 +211,7 @@ class WatthanaGeoFakePancake(GeoFakePancake):
     def list_geo_districts(self, province_id: str, **_: Any) -> list[dict[str, Any]]:
         return [{
             "id": "66_R_WATTHANA",
-            "name": "วัฒนา/ Wattana",
-            "name_en": "Wattana",
+            "name": "วัฒนา",
             "postcode": [10110],
             "province_id": province_id,
         }]
@@ -221,8 +220,7 @@ class WatthanaGeoFakePancake(GeoFakePancake):
         assert district_id == "66_R_WATTHANA"
         return [{
             "id": "66_R_KHLONG_TAN_NUEA",
-            "name": "คลองตันเหนือ/ Khlong Tan Nuea",
-            "name_en": "Khlong Tan Nuea",
+            "name": "คลองตันเหนือ",
             "postcode": [10110],
             "province_id": province_id,
             "district_id": district_id,
