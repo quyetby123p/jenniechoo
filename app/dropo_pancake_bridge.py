@@ -1278,13 +1278,26 @@ class DropoPancakeBridge:
         )
 
         district_rows = self._geo_rows("districts", province_id, "")
-        district_row = self._choose_geo_row(
-            district_rows,
-            district,
-            address_key,
-            postcode=postcode,
-            administrative_markers=("เขต", "อำเภอ", "อ.", "khet", "amphoe", "district"),
+        # Checkout data can carry the administrative values in the wrong
+        # legacy columns (for example a khwaeng in ``Quận/Huyện``). Prefer
+        # values explicitly labelled in the free-text address, then fall back
+        # to the sheet columns for older rows that have no labels.
+        address_district = self._extract_address_admin_value(
+            raw_address,
+            ("อำเภอ/เขต", "อำเภอ", "เขต", "khet", "amphoe", "district"),
         )
+        district_candidates = self._unique_nonempty(address_district, district) or [""]
+        district_row = None
+        for district_candidate in district_candidates:
+            district_row = self._choose_geo_row(
+                district_rows,
+                district_candidate,
+                address_key,
+                postcode=postcode,
+                administrative_markers=("เขต", "อำเภอ", "อ.", "khet", "amphoe", "district"),
+            )
+            if district_row:
+                break
         if not district_row:
             raise ValidationError(
                 "không chuẩn hóa được quận/huyện địa chỉ Thái từ địa chỉ tự do; "
@@ -1301,13 +1314,22 @@ class DropoPancakeBridge:
         )
 
         commune_rows = self._geo_rows("communes", province_id, district_id)
-        commune_row = self._choose_geo_row(
-            commune_rows,
-            commune,
-            address_key,
-            postcode=postcode,
-            administrative_markers=("แขวง", "ตำบล", "ต.", "khwaeng", "tambon", "subdistrict"),
+        address_commune = self._extract_address_admin_value(
+            raw_address,
+            ("ตำบล/แขวง", "ตำบล", "แขวง", "khwaeng", "tambon", "subdistrict"),
         )
+        commune_candidates = self._unique_nonempty(address_commune, commune) or [""]
+        commune_row = None
+        for commune_candidate in commune_candidates:
+            commune_row = self._choose_geo_row(
+                commune_rows,
+                commune_candidate,
+                address_key,
+                postcode=postcode,
+                administrative_markers=("แขวง", "ตำบล", "ต.", "khwaeng", "tambon", "subdistrict"),
+            )
+            if commune_row:
+                break
         if not commune_row:
             self.logger.warning(
                 "Không map được phường/xã Pancake: province=%s district=%s postcode=%s "
@@ -1356,6 +1378,46 @@ class DropoPancakeBridge:
             postcode,
         )
         return shipping_address
+
+    @staticmethod
+    def _unique_nonempty(*values: Any) -> list[str]:
+        """Return non-empty text candidates without retrying the same value."""
+        result: list[str] = []
+        seen: set[str] = set()
+        for value in values:
+            candidate = str(value or "").strip()
+            key = candidate.casefold()
+            if candidate and key not in seen:
+                result.append(candidate)
+                seen.add(key)
+        return result
+
+    @staticmethod
+    def _extract_address_admin_value(address: Any, markers: tuple[str, ...]) -> str:
+        """Extract the value following an explicit Thai/English geo marker.
+
+        JC checkout addresses may contain both a free-form location sequence
+        and labelled fragments such as ``ตำบล/แขวง Khlong Tan Nuea`` and
+        ``อำเภอ/เขต Watthana``. The labelled fragment is more reliable than a
+        legacy spreadsheet column, so use it as the first geo lookup input.
+        """
+        text = str(address or "")
+        marker_values = sorted(
+            {str(marker).strip() for marker in markers if str(marker).strip()},
+            key=len,
+            reverse=True,
+        )
+        if not marker_values:
+            return ""
+        marker_pattern = "|".join(re.escape(marker) for marker in marker_values)
+        match = re.search(
+            rf"(?:{marker_pattern})\s*[:\-]?\s*([^,;|]+)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            return ""
+        return re.sub(r"\s+", " ", match.group(1)).strip()
 
     def _geo_rows(self, kind: str, province_id: str, district_id: str) -> list[dict[str, Any]]:
         key = (kind, f"{province_id}:{district_id}")
@@ -1967,6 +2029,11 @@ class DropoPancakeBridge:
         # silently rewritten.
         normalized = normalized.replace("klongtoey", "khlongtoei")
         normalized = re.sub(r"(khlongtoei)(?:nu|nua)$", r"\1nuea", normalized)
+        # Common English spellings used by the checkout and Pancake geo
+        # catalog are equivalent for these Bangkok locations.
+        normalized = normalized.replace("wattana", "watthana")
+        normalized = normalized.replace("klongtan", "khlongtan")
+        normalized = re.sub(r"(khlongtan)(?:nu|nua)$", r"\1nuea", normalized)
         return normalized
 
     @classmethod
