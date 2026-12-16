@@ -236,6 +236,28 @@ def test_fetch_history_api_supports_has_next_page_path(tmp_path: Path) -> None:
     assert calls == [1, 2]
 
 
+def test_fetch_products_retries_transient_timeout(tmp_path: Path, monkeypatch) -> None:
+    settings = _dummy_settings(tmp_path)
+    client = ThaiDuongCodClient(settings=settings, logger=logging.getLogger("test"))
+    calls = 0
+
+    def fake_fetch_endpoint_rows(*, endpoint_cfg, search_text, filter_values=None):  # noqa: ANN001
+        del endpoint_cfg, search_text, filter_values
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise requests.exceptions.ReadTimeout("tdffm.com read timed out")
+        return [{"sku": "THA356-JC-A-224-White-S"}]
+
+    monkeypatch.setattr(client, "_fetch_endpoint_rows", fake_fetch_endpoint_rows)
+    monkeypatch.setattr("app.thai_duong_cod_client.time.sleep", lambda _seconds: None)
+
+    rows = client.fetch_products_for_sync({})
+
+    assert rows == [{"sku": "THA356-JC-A-224-White-S"}]
+    assert calls == 2
+
+
 def test_fetch_detail_api_supports_json_body_request_mode(tmp_path: Path) -> None:
     settings = _dummy_settings(tmp_path)
     settings.config_root.mkdir(parents=True, exist_ok=True)
