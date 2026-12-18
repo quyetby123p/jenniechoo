@@ -61,7 +61,10 @@ jobs:
       ADS2_META_API_VERSION: ${{ secrets.ADS2_META_API_VERSION || secrets.META_API_VERSION || 'v21.0' }}
 
       PANCAKE_API_BASE_URL: ${{ secrets.PANCAKE_API_BASE_URL || 'https://pos.pancake.vn/api/v1' }}
-      PANCAKE_API_KEY: ${{ secrets.PANCAKE_API_KEY }}
+      # PANCAKE_ACCESS_TOKEN is retained as a fallback because this repository
+      # has reached GitHub's repository-secret limit. It may contain the
+      # long-lived Pancake API key after credential rotation.
+      PANCAKE_API_KEY: ${{ secrets.PANCAKE_API_KEY || secrets.PANCAKE_ACCESS_TOKEN }}
       PANCAKE_ACCESS_TOKEN: ${{ secrets.PANCAKE_ACCESS_TOKEN }}
       PANCAKE_SHOP_ID: ${{ secrets.PANCAKE_SHOP_ID }}
       PANCAKE_PAGE_SIZE: ${{ secrets.PANCAKE_PAGE_SIZE || '200' }}
@@ -73,7 +76,7 @@ jobs:
       PANCAKE_TD_SYNC_STATE_PATH: storage/pancake_td_sync/state.json
 
       ADS2_PANCAKE_API_BASE_URL: ${{ secrets.ADS2_PANCAKE_API_BASE_URL || secrets.PANCAKE_API_BASE_URL || 'https://pos.pancake.vn/api/v1' }}
-      ADS2_PANCAKE_API_KEY: ${{ secrets.ADS2_PANCAKE_API_KEY }}
+      ADS2_PANCAKE_API_KEY: ${{ secrets.ADS2_PANCAKE_API_KEY || secrets.PANCAKE_API_KEY || secrets.ADS2_PANCAKE_ACCESS_TOKEN || secrets.PANCAKE_ACCESS_TOKEN }}
       ADS2_PANCAKE_ACCESS_TOKEN: ${{ secrets.ADS2_PANCAKE_ACCESS_TOKEN || secrets.PANCAKE_ACCESS_TOKEN }}
       ADS2_PANCAKE_SHOP_ID: ${{ secrets.ADS2_PANCAKE_SHOP_ID }}
       ADS2_PANCAKE_PAGE_SIZE: ${{ secrets.ADS2_PANCAKE_PAGE_SIZE || secrets.PANCAKE_PAGE_SIZE || '200' }}
