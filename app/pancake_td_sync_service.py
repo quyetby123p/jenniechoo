@@ -1336,7 +1336,14 @@ class PancakeToThaiDuongSyncService:
         price_paths = self._as_list(pancake_cfg.get("item_price_paths"))
         name_paths = self._as_list(pancake_cfg.get("item_name_paths"))
         if not code_paths:
-            code_paths = ["variation_info.sku", "variation_info.code", "sku", "code"]
+            code_paths = [
+                "variation_info.sku",
+                "variation_info.code",
+                "variation_info.product_code",
+                "variation_info.name",
+                "sku",
+                "code",
+            ]
         if not color_paths:
             color_paths = ["variation_info.color", "color", "variant.color"]
         if not qty_paths:
@@ -1350,6 +1357,7 @@ class PancakeToThaiDuongSyncService:
         for item in items:
             code_raw = str(self._extract_first_value(item, code_paths) or "").strip()
             color_raw = self._extract_item_color(item, color_paths)
+            size_raw = self._extract_item_size(item)
             qty = self._to_int(self._extract_first_value(item, qty_paths), fallback=1)
             qty = max(1, qty)
             unit_price = self._to_optional_float(self._extract_first_value(item, price_paths))
@@ -1357,10 +1365,17 @@ class PancakeToThaiDuongSyncService:
 
             if not code_raw:
                 raise ValueError("Thiếu mã SKU trong item Pancake.")
-            code_keys = self._candidate_sku_keys(code_raw)
+            # Pancake Web orders often expose the product code in
+            # variation_info.name (e.g. ADB505.C2609) and keep size in the
+            # variation fields. Include the size in the lookup string so a
+            # product with multiple sizes cannot map to an arbitrary variant.
+            lookup_code = code_raw
+            if size_raw and not self._extract_size_key(code_raw):
+                lookup_code = f"{code_raw}-{size_raw}"
+            code_keys = self._candidate_sku_keys(lookup_code)
             if not code_keys:
                 raise ValueError("SKU Pancake không hợp lệ.")
-            color_keys = self._color_candidate_keys(color_raw, color_alias, sku=code_raw)
+            color_keys = self._color_candidate_keys(color_raw, color_alias, sku=lookup_code)
 
             candidates: list[dict[str, Any]] = []
             for code_key in code_keys:
@@ -1373,7 +1388,7 @@ class PancakeToThaiDuongSyncService:
                 raise ValueError(f"Không tìm thấy SKU '{code_raw}' màu '{color_raw or 'trống'}' trên Thái Dương.")
             pick = self._select_product_candidate(
                 candidates,
-                source_sku=code_raw,
+                source_sku=lookup_code,
                 color_keys=color_keys,
             )
             mapped_items.append(
@@ -1554,6 +1569,23 @@ class PancakeToThaiDuongSyncService:
                 continue
             field_name = self._normalize_compare_text(str(field.get("name") or ""))
             if "mau" not in field_name and "color" not in field_name:
+                continue
+            value = str(field.get("value") or field.get("keyValue") or "").strip()
+            if value:
+                return value
+        return ""
+
+    def _extract_item_size(self, item: dict[str, Any]) -> str:
+        """Read size from Pancake's variation fields when no flat field exists."""
+        for path in ("variation_info.size", "size", "variant.size"):
+            value = str(self._extract_first_value(item, [path]) or "").strip()
+            if value:
+                return value
+        for field in self._extract_values(item, ["variation_info.fields[]", "fields[]"]):
+            if not isinstance(field, dict):
+                continue
+            field_name = self._normalize_compare_text(str(field.get("name") or ""))
+            if "size" not in field_name:
                 continue
             value = str(field.get("value") or field.get("keyValue") or "").strip()
             if value:
@@ -2686,6 +2718,7 @@ class PancakeToThaiDuongSyncService:
                 "source_url",
                 "url",
                 "order_sources",
+                "order_sources_name",
                 "order_sources[].name",
                 "order_sources[].source_name",
             ],
@@ -2702,6 +2735,8 @@ class PancakeToThaiDuongSyncService:
                 "jcdejccom",
                 "jenniechoocom",
                 "dropoio",
+                "web",
+                "ruza website",
             )
         )
 

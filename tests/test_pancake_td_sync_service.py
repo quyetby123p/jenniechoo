@@ -22,6 +22,59 @@ def test_web_order_detector_accepts_pancake_dropo_source_fields() -> None:
     assert PancakeToThaiDuongSyncService._is_dropo_order({"ads_source": "Dropo"}) is True
     assert PancakeToThaiDuongSyncService._is_dropo_order({"order_sources": "1022160"}) is True
     assert PancakeToThaiDuongSyncService._is_dropo_order({"note": "Nguồn: https://th.jcdejc.com/"}) is True
+    assert PancakeToThaiDuongSyncService._is_dropo_order({"order_sources_name": "Web"}) is True
+    assert PancakeToThaiDuongSyncService._is_dropo_order({"ads_source": "Ruza Website"}) is True
+
+
+def test_web_variation_fields_map_product_code_color_and_size(tmp_path: Path) -> None:
+    settings = _dummy_settings(tmp_path)
+    _write_basic_sync_config(settings)
+    service = PancakeToThaiDuongSyncService(
+        settings,
+        logging.getLogger("test"),
+        FakePancakeClient([]),
+        FakeThaiDuongClient(
+            product_rows=[
+                {"id": "p1", "sku": "THA540-ADB505-YELLOW-S/M", "color": "Yellow", "name": "ADB505"},
+                {"id": "p2", "sku": "THA540-QHF194-WHITE-M", "color": "White", "name": "QHF194"},
+            ]
+        ),
+    )
+    cfg = service._load_sync_config()
+    cfg["pancake"]["item_code_paths"] = ["variation_info.name"]
+    mapped = service._map_order_items(
+        {
+            "items": [
+                {
+                    "quantity": 1,
+                    "variation_info": {
+                        "name": "ADB505.C2609",
+                        "fields": [
+                            {"name": "COLOR", "value": "Yellow"},
+                            {"name": "SIZE", "value": "S/M"},
+                        ],
+                    },
+                },
+                {
+                    "quantity": 1,
+                    "variation_info": {
+                        "name": "QHF194.C2609",
+                        "fields": [
+                            {"name": "MÀU SẮC", "value": "White"},
+                            {"name": "SIZE", "value": "M"},
+                        ],
+                    },
+                },
+            ]
+        },
+        cfg,
+        {},
+    )
+
+    assert [item["sku"] for item in mapped] == [
+        "THA540-ADB505-YELLOW-S/M",
+        "THA540-QHF194-WHITE-M",
+    ]
 
 
 def test_sku_mapping_keeps_style_descriptor_and_embedded_size(tmp_path: Path) -> None:
