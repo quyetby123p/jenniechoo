@@ -36,6 +36,7 @@
       "variation_info.code",
       "variation_info.display_id",
       "variation_info.product_display_id",
+      "variation_info.name",
       "sku",
       "code"
     ],
@@ -97,11 +98,13 @@
         "sourceName",
         "order_source",
         "orderSource",
+        "order_sources",
+        "order_sources_name",
         "landing_url",
         "source_url",
         "url"
       ],
-      "source_markers": ["Dropo landing", "Dropo", "jcdejc.com", "vayxath.com", "dropo.io"],
+      "source_markers": ["Dropo landing", "Dropo", "jcdejc.com", "vayxath.com", "dropo.io", "Web", "Ruza Website"],
       "order_status_value": "DRAFT",
       "need_sale_value": true,
       "config_fee_value": 1

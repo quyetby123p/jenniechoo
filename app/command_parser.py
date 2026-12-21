@@ -759,6 +759,9 @@ def try_parse_pancake_td_sync_command(text: str) -> tuple[bool, str | None]:
         return False, None
 
     normalized = _normalize_text(raw)
+    if normalized == "dong bo thai duong":
+        return True, None
+
     prefix_match = re.match(r"^len\s*don(?=\s|$|#|[a-z]{2,}\d)", normalized)
     if not prefix_match:
         return False, None
