@@ -750,7 +750,16 @@ def load_settings(
         allow_fallback=True,
     ).rstrip("/")
     pancake_api_key = _profile_env("PANCAKE_API_KEY", prefix, "", allow_fallback=True)
-    pancake_access_token = _profile_env("PANCAKE_ACCESS_TOKEN", prefix, "", allow_fallback=True)
+    # A profile-specific API key must not be masked by an inherited main
+    # profile access token. Pancake can answer that token with HTTP 200 and an
+    # empty order list, preventing the client's API-key fallback from running.
+    # Keep shared-token fallback only when the profile has no own API key.
+    pancake_access_token = _profile_env(
+        "PANCAKE_ACCESS_TOKEN",
+        prefix,
+        "",
+        allow_fallback=profile_is_main or not pancake_api_key,
+    )
     pancake_shop_id = _parse_optional_int(
         _profile_env("PANCAKE_SHOP_ID", prefix, "", allow_fallback=profile_is_main),
         default=0,

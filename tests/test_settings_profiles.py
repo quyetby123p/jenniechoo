@@ -88,6 +88,26 @@ def test_load_settings_ads2_uses_prefixed_shop_and_enables_daily_report(
     assert settings.pancake_td_sync_state_path == "storage/ads2/pancake_td_sync/state.json"
 
 
+def test_load_settings_ads2_does_not_inherit_main_token_when_profile_api_key_exists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_required_profile_configs(tmp_path, "ads2")
+    _set_common_env(monkeypatch)
+    _set_ads2_required_env(monkeypatch)
+    monkeypatch.setenv("PANCAKE_ACCESS_TOKEN", "shared_pancake_token")
+    monkeypatch.setenv("PANCAKE_SHOP_ID", "111")
+    monkeypatch.setenv("ADS2_PANCAKE_API_KEY", "ads2_api_key")
+    monkeypatch.setenv("ADS2_PANCAKE_SHOP_ID", "222")
+    monkeypatch.delenv("ADS2_PANCAKE_ACCESS_TOKEN", raising=False)
+
+    settings = load_settings(project_root=tmp_path, profile="ads2")
+
+    assert settings.pancake_access_token == ""
+    assert settings.pancake_api_key == "ads2_api_key"
+    assert settings.pancake_shop_id == 222
+
+
 def test_load_settings_ads2_daily_report_notify_chat_prefers_prefixed_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
