@@ -206,6 +206,26 @@ class AmbiguousBangkokGeoFakePancake(GeoFakePancake):
             },
         ]
 
+
+class WatthanaGeoFakePancake(GeoFakePancake):
+    def list_geo_districts(self, province_id: str, **_: Any) -> list[dict[str, Any]]:
+        return [{
+            "id": "66_R_WATTHANA",
+            "name": "วัฒนา",
+            "postcode": [10110],
+            "province_id": province_id,
+        }]
+
+    def list_geo_communes(self, province_id: str, district_id: str, **_: Any) -> list[dict[str, Any]]:
+        assert district_id == "66_R_WATTHANA"
+        return [{
+            "id": "66_R_KHLONG_TAN_NUEA",
+            "name": "คลองตันเหนือ",
+            "postcode": [10110],
+            "province_id": province_id,
+            "district_id": district_id,
+        }]
+
 def build_bridge(
     values: list[list[Any]],
     *,
@@ -700,6 +720,24 @@ def test_geo_match_nhan_alias_phuong_xa_va_zip_dang_chuoi():
     assert chosen["id"] == "คลองสอง"
 
 
+def test_geo_match_legacy_english_romanization_for_khlong_toei_nuea():
+    bridge, _, _ = build_bridge([HEADER])
+    rows = [
+        {"id": "khlong-toei-nuea", "name": "คลองเตยเหนือ/ Khlong Toei Nuea", "postal_code": [10110]},
+        {"id": "khlong-tan-nuea", "name": "คลองตันเหนือ/ Khlong Tan Nuea", "postal_code": [10110]},
+    ]
+
+    chosen = bridge._choose_geo_row(
+        rows,
+        "Klongtoey Nu",
+        bridge._norm_geo_match("333/306 ตำบล/แขวง Klongtoey Nu อำเภอ/เขต Wattana กรุงเทพมหานคร"),
+        postcode="10110",
+        administrative_markers=("แขวง", "ตำบล", "ต.", "khwaeng", "tambon", "subdistrict"),
+    )
+
+    assert chosen["id"] == "khlong-toei-nuea"
+
+
 # ───────────────────────────── build_payload ─────────────────────────────
 
 
@@ -749,6 +787,28 @@ def test_payload_uu_tien_phuong_xa_va_quan_huyen_da_co_tren_sheet():
 
     assert payload["shipping_address"]["district_id"] == "66_R589"
     assert payload["shipping_address"]["commune_id"] == "66_R0000014"
+
+
+def test_payload_uu_tien_nhan_hanh_chinh_trong_dia_chi_khi_cot_sheet_bi_lech():
+    header = HEADER + ["จังหวัด / Province", "Quận/Huyện", "Phường/Xã"]
+    row = make_row(**{
+        "ที่อยู่เต็ม / Address + ZIP": (
+            "3014, Tenn Ekamai Hotel, 33, 39 Ekkamai Rd, "
+            "Khlong Tan Nuea, Watthana, ตำบล/แขวง Khlong Tan Nuea, "
+            "อำเภอ/เขต Watthana, กรุงเทพมหานคร, 10110"
+        ),
+        "รหัสไปรษณีย์ / ZIP": "10110",
+    }) + ["กรุงเทพมหานคร", "Khlong Tan Nuea", ""]
+    bridge, _, _ = build_bridge(
+        [header],
+        pancake=WatthanaGeoFakePancake(),
+        sku_map=SKU_MAP,
+    )
+
+    payload = bridge.build_order_payload(row, header)
+
+    assert payload["shipping_address"]["district_id"] == "66_R_WATTHANA"
+    assert payload["shipping_address"]["commune_id"] == "66_R_KHLONG_TAN_NUEA"
 
 
 def test_jc_online_paid_order_ghi_nhan_tien_da_thanh_toan_bang_the():

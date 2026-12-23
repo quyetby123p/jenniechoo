@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import base64
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,29 @@ async def run_update_for_bot(update_payload: dict[str, Any], *, bot_name: str, v
         return 0
 
     normalized_bot = str(bot_name or "main").strip().lower()
+    if normalized_bot == "ads2":
+        # ADS2 uses a separate Thai Duong shop. The legacy client reads the
+        # generic THAI_DUONG_* names, so project the profile credentials before
+        # building the runtime.
+        for suffix in (
+            "THAI_DUONG_API_BASE_URL",
+            "THAI_DUONG_API_TOKEN",
+            "THAI_DUONG_AUTH_REFRESH_TOKEN",
+            "THAI_DUONG_AUTH_USERNAME",
+            "THAI_DUONG_AUTH_EMAIL",
+            "THAI_DUONG_AUTH_PASSWORD",
+            "THAI_DUONG_CUSTOMER_CODE",
+            "THAI_DUONG_AUTO_AUTH_ENABLED",
+            "THAI_DUONG_AUTO_REFRESH_THRESHOLD_MINUTES",
+            "THAI_DUONG_AUTO_AUTH_MIN_RETRY_SECONDS",
+            "THAI_DUONG_AUTH_LOGIN_PATH",
+            "THAI_DUONG_AUTH_REFRESH_PATH",
+            "THAI_DUONG_AUTO_AUTH_STATE_PATH",
+        ):
+            profile_value = str(os.environ.get(f"ADS2_{suffix}", "") or "").strip()
+            if profile_value:
+                os.environ[suffix] = profile_value
+
     if normalized_bot == "bot3":
         runtime = build_assistant_runtime()
     elif normalized_bot == "main":

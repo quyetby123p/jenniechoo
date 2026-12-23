@@ -217,7 +217,7 @@ Script tren can GitHub CLI (`gh`) va `gh auth login` truoc khi chay.
 5. Cloudflare Worker cron tu dispatch GitHub Actions theo lich:
 - Local bot la scheduler chinh neu may dang bat. Khi local chay thanh cong, local goi Worker `/schedule/mark` de danh dau slot da xong.
 - Cloudflare Worker la backup +5 phut: neu khong thay marker local thi moi dispatch GitHub Actions.
-- Moi 30 phut: local sync truoc; cloud backup tai phut `:05/:35` cho batch `Pancake -> Thai Duong`.
+- Moi 10 phut: GitHub sync batch `Pancake -> Thai Duong`; Cloudflare van backup tai phut `:05/:35`.
 - 08:00 (Asia/Ho_Chi_Minh): local gui daily report ngay hom qua; cloud backup luc 08:05.
 - 09:00: local kiem tra token Meta/Thai Duong va Bot 3 hoi task trong ngay; cloud backup luc 09:05.
 - 17:00: Bot 3 hoi tien do task trong ngay; cloud backup luc 17:05.

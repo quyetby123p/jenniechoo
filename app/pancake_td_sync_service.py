@@ -2103,12 +2103,22 @@ class PancakeToThaiDuongSyncService:
             "landing_url",
             "source_url",
             "url",
+            "order_sources",
+            "order_sources_name",
         ]
         markers = [
             str(value).strip().casefold()
             for value in self._as_list(dropo_cfg.get("source_markers"))
             if str(value).strip()
-        ] or ["dropo landing", "dropo", "jcdejc.com", "vayxath.com", "dropo.io"]
+        ] or [
+            "dropo landing",
+            "dropo",
+            "jcdejc.com",
+            "vayxath.com",
+            "dropo.io",
+            "web",
+            "ruza website",
+        ]
         note_text = " ".join(
             str(value).strip().casefold()
             for value in self._extract_values(order, [*note_paths, *source_paths])

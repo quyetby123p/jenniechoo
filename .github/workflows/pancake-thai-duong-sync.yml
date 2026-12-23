@@ -3,7 +3,7 @@ name: Pancake to Thai Duong sync
 on:
   # GitHub Actions continues running when the local computer is turned off.
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch:
     inputs:
       profile:
@@ -26,13 +26,11 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: pancake-thai-duong-sync-${{ matrix.profile }}
-  cancel-in-progress: false
-
 jobs:
   sync:
-    if: ${{ github.event_name == 'schedule' || inputs.profile == matrix.profile }}
+    concurrency:
+      group: pancake-thai-duong-sync-${{ matrix.profile }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -63,7 +61,10 @@ jobs:
       ADS2_META_API_VERSION: ${{ secrets.ADS2_META_API_VERSION || secrets.META_API_VERSION || 'v21.0' }}
 
       PANCAKE_API_BASE_URL: ${{ secrets.PANCAKE_API_BASE_URL || 'https://pos.pancake.vn/api/v1' }}
-      PANCAKE_API_KEY: ${{ secrets.PANCAKE_API_KEY }}
+      # PANCAKE_ACCESS_TOKEN is retained as a fallback because this repository
+      # has reached GitHub's repository-secret limit. It may contain the
+      # long-lived Pancake API key after credential rotation.
+      PANCAKE_API_KEY: ${{ secrets.PANCAKE_API_KEY || secrets.PANCAKE_ACCESS_TOKEN }}
       PANCAKE_ACCESS_TOKEN: ${{ secrets.PANCAKE_ACCESS_TOKEN }}
       PANCAKE_SHOP_ID: ${{ secrets.PANCAKE_SHOP_ID }}
       PANCAKE_PAGE_SIZE: ${{ secrets.PANCAKE_PAGE_SIZE || '200' }}
@@ -75,7 +76,7 @@ jobs:
       PANCAKE_TD_SYNC_STATE_PATH: storage/pancake_td_sync/state.json
 
       ADS2_PANCAKE_API_BASE_URL: ${{ secrets.ADS2_PANCAKE_API_BASE_URL || secrets.PANCAKE_API_BASE_URL || 'https://pos.pancake.vn/api/v1' }}
-      ADS2_PANCAKE_API_KEY: ${{ secrets.ADS2_PANCAKE_API_KEY }}
+      ADS2_PANCAKE_API_KEY: ${{ secrets.ADS2_PANCAKE_API_KEY || secrets.PANCAKE_API_KEY || secrets.ADS2_PANCAKE_ACCESS_TOKEN || secrets.PANCAKE_ACCESS_TOKEN }}
       ADS2_PANCAKE_ACCESS_TOKEN: ${{ secrets.ADS2_PANCAKE_ACCESS_TOKEN || secrets.PANCAKE_ACCESS_TOKEN }}
       ADS2_PANCAKE_SHOP_ID: ${{ secrets.ADS2_PANCAKE_SHOP_ID }}
       ADS2_PANCAKE_PAGE_SIZE: ${{ secrets.ADS2_PANCAKE_PAGE_SIZE || secrets.PANCAKE_PAGE_SIZE || '200' }}
@@ -116,19 +117,23 @@ jobs:
 
     steps:
       - name: Checkout
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.profile == matrix.profile }}
         uses: actions/checkout@v4
 
       - name: Setup Python
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.profile == matrix.profile }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install dependencies
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.profile == matrix.profile }}
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Restore profile state
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.profile == matrix.profile }}
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -141,6 +146,7 @@ jobs:
             pancake-td-sync-${{ matrix.profile }}-
 
       - name: Check required secrets
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.profile == matrix.profile }}
         shell: bash
         run: |
           missing=()
@@ -173,10 +179,11 @@ jobs:
           fi
 
       - name: Sync Pancake to Thai Duong
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.profile == matrix.profile }}
         run: python -m app.scheduled_tasks --profile "${{ matrix.profile }}" pancake-td-sync --notify "${{ github.event_name == 'workflow_dispatch' && inputs.notify || 'auto' }}"
 
       - name: Save profile state
-        if: always()
+        if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.profile == matrix.profile) }}
         uses: actions/cache/save@v4
         with:
           path: |

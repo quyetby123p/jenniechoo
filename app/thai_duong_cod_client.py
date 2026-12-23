@@ -81,7 +81,7 @@ class ThaiDuongCodClient:
         raise ValidationError("Khong co nguon du lieu chi tiet doi soat COD kha dung (API/CSV)." + hint)
 
     def fetch_products_for_sync(self, endpoint_cfg: dict[str, Any]) -> list[dict[str, Any]]:
-        rows = self._fetch_endpoint_rows(endpoint_cfg=endpoint_cfg, search_text="")
+        rows = self._fetch_sync_endpoint_rows_with_retry(endpoint_cfg=endpoint_cfg, search_text="")
         return [item for item in rows if isinstance(item, dict)]
 
     def fetch_orders_for_sync(
@@ -91,7 +91,7 @@ class ThaiDuongCodClient:
         search_text: str = "",
         extra_filters: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        rows = self._fetch_endpoint_rows(
+        rows = self._fetch_sync_endpoint_rows_with_retry(
             endpoint_cfg=endpoint_cfg,
             search_text=str(search_text or "").strip(),
             filter_values=extra_filters if isinstance(extra_filters, dict) else {},
@@ -116,12 +116,65 @@ class ThaiDuongCodClient:
         if reference_filter_field:
             filter_values[reference_filter_field] = normalized_reference
 
-        rows = self._fetch_endpoint_rows(
+        rows = self._fetch_sync_endpoint_rows_with_retry(
             endpoint_cfg=endpoint_cfg,
             search_text=normalized_reference,
             filter_values=filter_values,
         )
         return [item for item in rows if isinstance(item, dict)]
+
+    def _fetch_sync_endpoint_rows_with_retry(
+        self,
+        *,
+        endpoint_cfg: dict[str, Any],
+        search_text: str,
+        filter_values: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Retry transient failures for read-only Thai Duong sync lookups.
+
+        Product and duplicate lookups are safe to retry. Order creation is kept
+        on the non-retrying request path so a slow response cannot create a
+        duplicate order.
+        """
+
+        max_attempts = max(1, self._to_int(getattr(self.settings, "retry_max", 3), fallback=3))
+        raw_backoff = getattr(self.settings, "retry_backoff_seconds", [2, 5, 10])
+        backoff_seconds: list[float] = []
+        if isinstance(raw_backoff, (list, tuple)):
+            for value in raw_backoff:
+                try:
+                    backoff_seconds.append(max(0.0, float(value)))
+                except (TypeError, ValueError):
+                    continue
+        if not backoff_seconds:
+            backoff_seconds = [2.0, 5.0, 10.0]
+
+        last_error: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return self._fetch_endpoint_rows(
+                    endpoint_cfg=endpoint_cfg,
+                    search_text=search_text,
+                    filter_values=filter_values,
+                )
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                last_error = exc
+                if attempt >= max_attempts:
+                    break
+                delay = backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)]
+                self.logger.warning(
+                    "Thai Duong sync lookup timeout/connection error; retry %s/%s after %.1fs: %s",
+                    attempt + 1,
+                    max_attempts,
+                    delay,
+                    exc,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+
+        if last_error is not None:
+            raise last_error
+        return []
 
     def create_order_for_sync(
         self,

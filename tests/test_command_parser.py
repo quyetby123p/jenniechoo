@@ -325,6 +325,10 @@ def test_try_parse_pancake_td_sync_command_plain() -> None:
     assert try_parse_pancake_td_sync_command("len don") == (True, None)
 
 
+def test_try_parse_pancake_td_sync_command_manual_alias() -> None:
+    assert try_parse_pancake_td_sync_command("đồng bộ thái dương") == (True, None)
+
+
 def test_try_parse_pancake_td_sync_command_order_code() -> None:
     assert try_parse_pancake_td_sync_command("lên đơn JCT310") == (True, "JCT310")
 
