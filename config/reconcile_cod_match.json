@@ -107,6 +107,13 @@
     "fee_minor_unit_factor": 100
   },
   "pancake": {
+    "web_api_care_by_shop": {
+      "407330767": {
+        "name": "Phạm Văn Quyết",
+        "host": "th.jcdejc.com",
+        "source_id": "1022160"
+      }
+    },
     "awb_paths": [
       "shippingOrderCode",
       "shipping_order_code",

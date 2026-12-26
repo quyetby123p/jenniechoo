@@ -309,6 +309,7 @@ class ReconcileCodSheetService:
             skipped = max(0, len(row_payloads) - inserted)
         result["inserted"] = inserted
         result["skipped_existing"] = skipped
+        result["updated_existing"] = self._to_int(response_payload.get("updated_existing"))
         result["sheet_title"] = str(response_payload.get("sheet_title", "")).strip()
         result["product_sync"] = self._parse_apps_script_product_sync(
             response_payload,
@@ -375,63 +376,7 @@ class ReconcileCodSheetService:
             raise FileNotFoundError(f"Khong tim thay file credentials Google Sheet: {credentials_file}")
 
         headers = self._build_auth_headers(credentials_file)
-        gid = int(self.settings.reconcile_cod_sheet_gid)
-        sheet_title = self._resolve_sheet_title(spreadsheet_id, gid, headers=headers)
-        result["sheet_title"] = sheet_title
-
-        existing_index = self._load_existing_row_index(
-            spreadsheet_id=spreadsheet_id,
-            sheet_title=sheet_title,
-            headers=headers,
-        )
-        rows_to_append: list[list[Any]] = []
-        repair_updates: list[dict[str, Any]] = []
-        repaired_rows: set[int] = set()
-        skipped = 0
-        for item in row_payloads:
-            key = str(item.get("key", "")).strip()
-            values = item.get("values", [])
-            existing = existing_index.get(key) if key else None
-            if existing:
-                skipped += 1
-                updates = self._build_existing_row_repairs(item, existing=existing)
-                if updates:
-                    repair_updates.extend(updates)
-                    row_number = self._to_int(existing.get("row"), fallback=0)
-                    if row_number > 0:
-                        repaired_rows.add(row_number)
-                continue
-            if isinstance(values, list):
-                rows_to_append.append(values)
-            if key:
-                existing_index[key] = {"row": 0, "label": "", "pos": ""}
-
-        if rows_to_append:
-            start_row = self._find_next_blank_row_from_anchor_column(
-                spreadsheet_id=spreadsheet_id,
-                sheet_title=sheet_title,
-                headers=headers,
-                anchor_column="Q",
-                start_row=4,
-            )
-            self._append_rows(
-                spreadsheet_id=spreadsheet_id,
-                sheet_title=sheet_title,
-                headers=headers,
-                rows=rows_to_append,
-                start_row=start_row,
-            )
-        if repair_updates:
-            self._write_cell_updates(
-                spreadsheet_id=spreadsheet_id,
-                sheet_title=sheet_title,
-                headers=headers,
-                updates=repair_updates,
-            )
-        result["inserted"] = len(rows_to_append)
-        result["skipped_existing"] = skipped
-        result["updated_existing"] = len(repaired_rows)
-        return result
+        return self._sync_financial_rows(spreadsheet_id, headers, row_payloads, result)
 
     def _sync_via_oauth_user(self, *, row_payloads: list[dict[str, Any]], result: dict[str, Any]) -> dict[str, Any]:
         spreadsheet_id = str(self.settings.reconcile_cod_sheet_spreadsheet_id).strip()
@@ -444,6 +389,15 @@ class ReconcileCodSheetService:
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
+        return self._sync_financial_rows(spreadsheet_id, headers, row_payloads, result)
+
+    def _sync_financial_rows(
+        self,
+        spreadsheet_id: str,
+        headers: dict[str, str],
+        row_payloads: list[dict[str, Any]],
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
         gid = int(self.settings.reconcile_cod_sheet_gid)
         sheet_title = self._resolve_sheet_title(spreadsheet_id, gid, headers=headers)
         result["sheet_title"] = sheet_title
@@ -453,6 +407,25 @@ class ReconcileCodSheetService:
             sheet_title=sheet_title,
             headers=headers,
         )
+        if any(item["values"][12] for item in row_payloads):
+            # Read formulas too: a formula displaying "" is not a blank care cell.
+            care_range = quote(f"'{self._escape_sheet_title(sheet_title)}'!N3:N", safe="")
+            care_rows = self._request_json(
+                "GET",
+                f"{self._SHEETS_API_BASE}/{spreadsheet_id}/values/{care_range}",
+                headers=headers,
+                params={"majorDimension": "ROWS", "valueRenderOption": "FORMULA"},
+            ).get("values", [])
+            title = care_rows[0][0] if care_rows and care_rows[0] else ""
+            if " ".join(str(title).lower().split()) != "người care đơn":
+                self.logger.warning("Bỏ qua người care: tiêu đề %s!N3 không khớp.", sheet_title)
+                for item in row_payloads:
+                    item["values"][12] = None
+            else:
+                for entry in existing_index.values():
+                    offset = entry["row"] - 3
+                    if 0 <= offset < len(care_rows) and care_rows[offset]:
+                        entry["care"] = care_rows[offset][0]
         rows_to_append: list[list[Any]] = []
         repair_updates: list[dict[str, Any]] = []
         repaired_rows: set[int] = set()
@@ -1521,6 +1494,7 @@ class ReconcileCodSheetService:
                 "row": 4 + offset,
                 "label": row[0] if len(row) > 0 else "",
                 "pos": row[2] if len(row) > 2 else "",
+                "care": row[12] if len(row) > 12 else "",
             }
         return index
 
@@ -1614,7 +1588,7 @@ class ReconcileCodSheetService:
         for item in updates:
             row = self._to_int(item.get("row"), fallback=0)
             column = str(item.get("column", "")).strip().upper()
-            if row <= 0 or column not in {"B", "D"}:
+            if row < 4 or column not in {"B", "D", "N"}:
                 continue
             data_items.append(
                 {
@@ -1656,6 +1630,9 @@ class ReconcileCodSheetService:
             updates.append({"row": row_number, "column": "B", "value": expected_label})
         if self._should_repair_cell(expected_pos, current_pos):
             updates.append({"row": row_number, "column": "D", "value": expected_pos})
+        care = values[12] if len(values) > 12 else None
+        if care and existing.get("care") in (None, "") and current_pos in ("", None, expected_pos):
+            updates.append({"row": row_number, "column": "N", "value": care})
         return updates
 
     @staticmethod
@@ -1703,7 +1680,9 @@ class ReconcileCodSheetService:
             merged: list[Any] = []
             for col in range(width):
                 new_value = current[col] if col < len(current) else None
-                if new_value is None:
+                if col == 12 and (len(existing) > col and existing[col] not in ("", None)):
+                    merged.append(None)  # Sheets skips null; never replace a manual name or formula.
+                elif new_value is None:
                     existing_value = existing[col] if col < len(existing) else ""
                     merged.append(existing_value)
                 else:
@@ -1777,6 +1756,9 @@ class ReconcileCodSheetService:
         cols_b_to_ak: list[Any] = [None] * 36
         cols_b_to_ak[0] = col_b  # B
         cols_b_to_ak[2] = pos_order_code  # D (Mã đơn POS Pancake)
+        care = self._clean_text(record.get("pancake_care_name"))
+        if pos_order_code and care and not care.startswith("=") and record.get("match_result") not in {"ambiguous", "not_found"}:
+            cols_b_to_ak[12] = care  # N (Người care đơn)
         cols_b_to_ak[13] = td_awb  # O
         cols_b_to_ak[14] = send_date  # P
         cols_b_to_ak[15] = detail_settlement  # Q

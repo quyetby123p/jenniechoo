@@ -150,6 +150,58 @@ def _write_reconcile_configs(settings: Settings, *, mapped_status: int | None = 
     )
 
 
+@pytest.mark.parametrize(
+    "source,creator,shop,expected",
+    [
+        ({"order_sources": "1022160"}, None, 407330767, "Phạm Văn Quyết"),
+        ({"note": "Item | Nguồn: https://th.jcdejc.com/p?id=1"}, {"name": "API"}, 407330767, "Phạm Văn Quyết"),
+        ({"note": "Nguồn: https://th.jcdejc.com.example.org/"}, None, 407330767, "nghiem"),
+        ({"order_sources": "-1"}, None, 407330767, "nghiem"),
+        ({"order_sources": "1022160"}, {"name": "Manual"}, 407330767, "nghiem"),
+        ({"order_sources": "1022160"}, None, 456, "nghiem"),
+    ],
+)
+def test_care_web_api_override_is_shop_specific(tmp_path, source, creator, shop, expected):
+    settings = _dummy_settings(tmp_path, pancake_shop_id=shop)
+    _write_reconcile_configs(settings)
+    pc = _FakePancakeClient([{
+        "id": "JC1", "third_party_id": "TH1", "creator": creator, "status": 2,
+        "assigning_seller_id": "s", "assigning_seller": {"id": "s", "name": "nghiem"},
+        "assigning_care": {"name": "Other"}, **source,
+    }])
+    td = _FakeThaiDuongClient([{"settlement_date": "2026-05-09"}], [
+        {"awb": "TH1", "status_text": "Giao hàng thành công", "settlement_date": "2026-05-09"},
+    ])
+    service = ReconcileCodService(settings, logging.getLogger("test"), pc, td)
+    cfg = service._load_match_config()
+    cfg["pancake"]["web_api_care_by_shop"] = {
+        "407330767": {"name": "Phạm Văn Quyết", "host": "th.jcdejc.com", "source_id": "1022160"}
+    }
+    dump_json(settings.reconcile_cod_match_config_path, cfg)
+    report = service.generate_report(date(2026, 5, 9))
+    assert report["records"][0]["pancake_care_name"] == expected
+    assert pc.update_calls == []
+
+
+def test_care_and_products_share_one_verified_detail_request(tmp_path, monkeypatch):
+    pc = _FakePancakeClient([])
+    calls = []
+
+    def detail(code):
+        calls.append(code)
+        return {"id": "JC1", "assigning_seller": {"id": "s", "name": "Staff"},
+                "items": [{"quantity": 1, "sku": "SKU"}]}
+
+    monkeypatch.setattr(pc, "get_order_detail", detail, raising=False)
+    service = ReconcileCodService(_dummy_settings(tmp_path), logging.getLogger("test"), pc, _FakeThaiDuongClient([], []))
+    order = {"creator": {"name": "Other"}, "assigning_seller_id": "s"}
+    assert service._pancake_care_name(order, order_id="JC1", profile="main", rules={}) == "Staff"
+    lines, error = service._extract_pancake_product_lines(order, order_id="JC1", profile="main")
+    assert lines and not error and calls == ["JC1"]
+    assert not service._pancake_care_name(order, order_id="JC2", profile="main", rules={})
+    assert not service._pancake_care_name({**order, "assigning_seller_id": "other"}, order_id="JC1", profile="main", rules={})
+
+
 def test_reconcile_cod_match_unique_by_awb(tmp_path: Path) -> None:
     settings = _dummy_settings(tmp_path)
     _write_reconcile_configs(settings, mapped_status=2)
@@ -702,6 +754,7 @@ def test_reconcile_cod_ambiguous_after_identity_fallback(tmp_path: Path) -> None
     record = report["records"][0]
     assert record["match_tier"] == "identity"
     assert record["match_result"] == "ambiguous"
+    assert not record["pancake_care_name"]
 
 
 def test_reconcile_cod_matches_zero_cod_exchange_by_thai_duong_order_reference(tmp_path: Path) -> None:

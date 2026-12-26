@@ -52,6 +52,7 @@ def _dummy_settings(tmp_path: Path, **overrides: Any) -> Settings:
         reconcile_cod_status_map_path="config/reconcile_cod_status_map.json",
         reconcile_cod_pancake_lookback_days=3650,
         reconcile_cod_sheet_enabled=True,
+        reconcile_cod_product_sheet_enabled=False,
         reconcile_cod_sheet_mode="service_account",
         reconcile_cod_sheet_webhook_url="",
         reconcile_cod_sheet_webhook_secret="",
@@ -424,6 +425,51 @@ def test_find_next_blank_row_from_anchor_column_uses_last_non_empty(tmp_path: Pa
         start_row=3,
     )
     assert row == 7
+
+
+def test_finance_care_writes_only_verified_blank_n_cells(tmp_path, monkeypatch):
+    service = ReconcileCodSheetService(_dummy_settings(tmp_path), logging.getLogger("test"))
+    monkeypatch.setattr(service, "_resolve_sheet_title", lambda *a, **kw: "Doi-soat")
+    monkeypatch.setattr(service, "_find_next_blank_row_from_anchor_column", lambda **kw: 7)
+    writes = []
+    header = "Người care đơn"
+
+    def request(method, url, **kw):
+        if method != "GET":
+            writes.append((unquote(url), kw["data"]))
+            return {}
+        if unquote(url).endswith("!B4:Q"):
+            return {"values": [
+                ["DA-TL.JE", "", f"JC{i}"] + [""] * 10 + [f"TH{i}", "", "2026-12-04"]
+                for i in range(4, 7)
+            ]}
+        if unquote(url).endswith("!N3:N"):
+            assert kw["params"]["valueRenderOption"] == "FORMULA"
+            return {"values": [[header], [], ["Manual"], ['=IFERROR(A6;"")']]}
+        assert unquote(url).endswith("!B7:AK8")
+        return {"values": [[], [""] * 12 + ["=A8"]]}
+
+    monkeypatch.setattr(service, "_request_json", request)
+    records = [
+        {"td_awb": f"TH{i}", "pancake_order_id": f"JC{i}", "pancake_care_name": "Staff",
+         "match_result": "already_correct"} for i in range(4, 9)
+    ]
+    for header in ("Người care đơn", "Trạng thái xử lý"):
+        writes.clear()
+        payloads = service._build_row_payloads(records, settlement_date="2026-12-04")
+        result = service._sync_financial_rows("sheet", {}, payloads, {})
+        assert result["inserted"] == 2 and result["skipped_existing"] == 3
+        assert writes[1][0].endswith("!M7:AK8")
+        assert writes[1][1]["values"][1][1] is None
+        if header == "Người care đơn":
+            assert writes[1][1]["values"][0][1] == "Staff"
+            assert writes[2][1]["data"] == [
+                {"range": "'Doi-soat'!N4", "majorDimension": "ROWS", "values": [["Staff"]]}
+            ]
+            assert result["updated_existing"] == 1
+        else:
+            assert not writes[1][1]["values"][0][1]
+            assert len(writes) == 2 and not result["updated_existing"]
 
 
 def test_merge_rows_with_existing_preserves_formula_cells(tmp_path: Path) -> None:

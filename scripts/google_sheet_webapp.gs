@@ -57,14 +57,26 @@ function _syncFinancialSheet(sheet, rows) {
   });
   if (!candidates.length) return result;
 
-  const existingKeys = new Set();
+  const existingKeys = new Map();
+  const careEnabled = sheet.getRange('N3').getDisplayValue().trim().toLowerCase().replace(/\s+/g, ' ') === 'người care đơn';
   const lastRow = Math.max(3, sheet.getLastRow());
   const rowCount = Math.max(0, lastRow - 3);
   if (rowCount > 0) {
-    sheet.getRange(4, 15, rowCount, 3).getDisplayValues().forEach(function(row) {
+    sheet.getRange(4, 15, rowCount, 3).getDisplayValues().forEach(function(row, index) {
       const key = _financialKey(row[0], row[2]);
-      if (key) existingKeys.add(key);
+      if (key && !existingKeys.has(key)) existingKeys.set(key, index + 4);
     });
+  }
+
+  function fillCare(row, values) {
+    const name = String(values[12] || '').trim();
+    if (!careEnabled || !row || !name || name.startsWith('=') || !values[2]) return false;
+    const currentPos = sheet.getRange(row, 4).getDisplayValue();
+    if (currentPos && currentPos !== String(values[2])) return false;
+    const cell = sheet.getRange(row, 14);
+    if (!cell.isBlank()) return false;
+    cell.setValue(name);
+    return true;
   }
 
   const pending = [];
@@ -72,11 +84,12 @@ function _syncFinancialSheet(sheet, rows) {
     const values = _fitRow(item.values, 36);
     const key = String(item.key || '') || _financialKey(values[13], values[15]);
     if (key && existingKeys.has(key)) {
+      if (fillCare(existingKeys.get(key), values)) result.updated_existing += 1;
       result.skipped_existing += 1;
       return;
     }
     pending.push(values);
-    if (key) existingKeys.add(key);
+    if (key) existingKeys.set(key, 0);
   });
   if (!pending.length) return result;
 
@@ -93,7 +106,9 @@ function _syncFinancialSheet(sheet, rows) {
     });
   });
   sheet.getRange(startRow, 2, pending.length, 10).setValues(merged.map(function(row) { return row.slice(0, 10); }));
-  sheet.getRange(startRow, 13, pending.length, 25).setValues(merged.map(function(row) { return row.slice(11, 36); }));
+  // L:M are managed by the sheet. Never replace an existing N value or formula.
+  sheet.getRange(startRow, 15, pending.length, 23).setValues(merged.map(function(row) { return row.slice(13, 36); }));
+  pending.forEach(function(values, index) { fillCare(startRow + index, values); });
   result.inserted = pending.length;
   return result;
 }

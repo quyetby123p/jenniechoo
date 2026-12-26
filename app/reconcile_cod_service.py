@@ -30,7 +30,7 @@ class ReconcileCodService:
         self.pancake = pancake_client
         self.thai_duong = thai_duong_client
         self._extra_pancake_clients: dict[str, PancakePosClient] = {}
-        self._pancake_product_detail_cache: dict[str, dict[str, Any]] = {}
+        self._pancake_detail_cache: dict[tuple[str, str], tuple[dict[str, Any], str]] = {}
         self._ensure_layout()
 
     def _ensure_layout(self) -> None:
@@ -46,7 +46,7 @@ class ReconcileCodService:
     def generate_report(self, settlement_date: date | None = None) -> dict[str, Any]:
         errors: dict[str, str] = {}
         warnings: list[str] = []
-        self._pancake_product_detail_cache = {}
+        self._pancake_detail_cache = {}
         match_cfg = self._load_match_config()
         target_date = settlement_date or self._resolve_default_settlement_date(match_cfg, warnings)
 
@@ -961,6 +961,7 @@ class ReconcileCodService:
                 "pancake_profile": "",
                 "pancake_shop_id": None,
                 "pancake_sheet_label": "",
+                "pancake_care_name": "",
                 "product_lines": [],
                 "product_detail_status": "not_applicable",
                 "product_detail_error": "",
@@ -1016,6 +1017,10 @@ class ReconcileCodService:
             record["pancake_profile"] = self._clean_text(meta.get("profile", ""))
             record["pancake_shop_id"] = meta.get("shop_id")
             record["pancake_sheet_label"] = self._clean_text(meta.get("sheet_label", ""))
+            record["pancake_care_name"] = self._pancake_care_name(
+                matched, order_id=record["pancake_order_id"], profile=record["pancake_profile"],
+                rules=pc_cfg.get("web_api_care_by_shop", {}),
+            )
 
             if target_status_int is None:
                 record["match_result"] = "unmapped_status"
@@ -1096,6 +1101,74 @@ class ReconcileCodService:
             "missing_product_order_codes": missing_orders,
         }
 
+    def _pancake_order_detail(self, order_id: str, profile: str) -> tuple[dict[str, Any], str]:
+        if not order_id:
+            return {}, ""
+        key = (self._normalize_profile_name(profile), order_id)
+        if key not in self._pancake_detail_cache:
+            detail: dict[str, Any] = {}
+            error = ""
+            try:
+                client = self._get_pancake_client_for_profile(profile)
+                fetch = getattr(client, "get_order_detail", None)
+                payload = fetch(order_id) if callable(fetch) else None
+                if isinstance(payload, dict):
+                    detail_id = self._clean_text(payload.get("id"))
+                    shop = self._clean_text(payload.get("shop_id"))
+                    expected_shop = getattr(getattr(client, "settings", None), "pancake_shop_id", None)
+                    if (detail_id and detail_id != order_id) or (shop and expected_shop and shop != str(expected_shop)):
+                        raise ValueError("Pancake trả về sai mã đơn hoặc shop.")
+                    detail = payload
+            except Exception as exc:  # noqa: BLE001
+                error = f"Không lấy được chi tiết đơn {order_id}: {exc}"
+            self._pancake_detail_cache[key] = (detail, error)
+        return self._pancake_detail_cache[key]
+
+    def _pancake_care_name(
+        self, order: dict[str, Any], *, order_id: str, profile: str, rules: dict[str, Any]
+    ) -> str:
+        shop = self._clean_text(order.get("_reconcile_pancake_shop_id") or order.get("shop_id"))
+        if order.get("shop_id") and str(order["shop_id"]) != shop:
+            return ""
+        rule = rules.get(shop) if isinstance(rules, dict) else None
+        if isinstance(rule, dict):
+            if "creator" not in order or not any(order.get(k) for k in ("note", "order_sources", "ads_source")):
+                detail, _ = self._pancake_order_detail(order_id, profile)
+                order = {**order, **detail}
+            # The JC checkout bridge sets the source URL in note; API-created
+            # orders have no human creator even when POS auto-assigns a seller.
+            creator = order.get("creator")
+            creator_name = creator.get("name") if isinstance(creator, dict) else creator
+            api_created = ("creator" in order and creator is None) or self._clean_text(creator_name).casefold() == "api"
+            host = self._clean_text(rule.get("host"))
+            source_id = self._clean_text(rule.get("source_id"))
+            web_note = host and re.search(
+                rf"(?:^|\|)\s*Nguồn:\s*https?://{re.escape(host)}(?=[/?#\s|]|$)",
+                str(order.get("note") or ""), re.IGNORECASE,
+            )
+            web_source = source_id and self._clean_text(order.get("order_sources")) == source_id
+            if api_created and (web_note or web_source):
+                return self._clean_text(rule.get("name"))
+
+        # "Phân công cho" is the assigned seller, not the creator or assigning_care.
+        seller = order.get("assigning_seller")
+        seller_id = self._clean_text(order.get("assigning_seller_id"))
+        if not isinstance(seller, dict) or not self._clean_text(seller.get("name")):
+            if "assigning_seller" in order and seller is None and not seller_id:
+                return ""
+            detail, _ = self._pancake_order_detail(order_id, profile)
+            seller = detail.get("assigning_seller")
+            detail_id = self._clean_text(detail.get("assigning_seller_id"))
+            if seller_id and detail_id and seller_id != detail_id:
+                return ""
+            seller_id = seller_id or detail_id
+        if not isinstance(seller, dict):
+            return ""
+        if seller_id and self._clean_text(seller.get("id")) != seller_id:
+            return ""
+        name = seller.get("name")
+        return self._clean_text(name) if isinstance(name, str) else ""
+
     def _extract_pancake_product_lines(
         self,
         order: dict[str, Any],
@@ -1103,32 +1176,14 @@ class ReconcileCodService:
         order_id: str,
         profile: str,
     ) -> tuple[list[dict[str, Any]], str]:
-        cache_key = f"{self._normalize_profile_name(profile)}|{order_id}"
-        if cache_key in self._pancake_product_detail_cache:
-            cached = self._pancake_product_detail_cache[cache_key]
-            return (
-                list(cached.get("lines", [])),
-                str(cached.get("error", "")).strip(),
-            )
-
         raw_items = order.get("items") if isinstance(order, dict) else None
         detail_error = ""
         if not isinstance(raw_items, list) or not raw_items:
-            detail_fn = None
-            if order_id:
-                try:
-                    client = self._get_pancake_client_for_profile(profile)
-                    detail_fn = getattr(client, "get_order_detail", None)
-                    if callable(detail_fn):
-                        detail_payload = detail_fn(order_id)
-                        if isinstance(detail_payload, dict):
-                            raw_items = detail_payload.get("items")
-                except Exception as exc:  # noqa: BLE001
-                    detail_error = f"Không lấy được chi tiết sản phẩm đơn {order_id}: {exc}"
+            detail, detail_error = self._pancake_order_detail(order_id, profile)
+            raw_items = detail.get("items")
             if not isinstance(raw_items, list) or not raw_items:
                 if not detail_error:
                     detail_error = "Pancake không trả danh sách sản phẩm cho đơn đã match."
-                self._pancake_product_detail_cache[cache_key] = {"lines": [], "error": detail_error}
                 return [], detail_error
 
         aggregate: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -1174,7 +1229,6 @@ class ReconcileCodService:
                         current["sale_price"] = None
 
         lines = list(aggregate.values()) if not detail_error else []
-        self._pancake_product_detail_cache[cache_key] = {"lines": lines, "error": detail_error}
         return lines, detail_error
 
     @staticmethod
@@ -1471,6 +1525,7 @@ class ReconcileCodService:
             "pancake_profile",
             "pancake_shop_id",
             "pancake_sheet_label",
+            "pancake_care_name",
             "target_status",
         ]
         with path.open("w", encoding="utf-8-sig", newline="") as handle:
