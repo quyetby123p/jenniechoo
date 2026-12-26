@@ -102,7 +102,9 @@ class PancakeToThaiDuongSyncService:
                     "failed": 0,
                     "errors": [],
                     "created_order_ids": [],
+                    "created_order_codes": [],
                     "created_order_links": [],
+                    "skipped_before_cursor": 0,
                     "processed_order_ids": [],
                     "run_path": "",
                     "notify": False,
@@ -132,7 +134,9 @@ class PancakeToThaiDuongSyncService:
                     "failed": 0,
                     "errors": [],
                     "created_order_ids": [],
+                    "created_order_codes": [],
                     "processed_order_ids": [],
+                    "skipped_before_cursor": 0,
                     "run_path": "",
                     "notify": False,
                     "notify_max_error_lines": self._to_int(notify_cfg.get("max_error_lines"), fallback=10),
@@ -172,8 +176,10 @@ class PancakeToThaiDuongSyncService:
             "failed": 0,
             "errors": [],
             "created_order_ids": [],
+            "created_order_codes": [],
             "created_order_links": [],
             "processed_order_ids": [],
+            "skipped_before_cursor": 0,
             "print_note_synced": 0,
             "print_note_failed": 0,
             "sale_status_synced": 0,
@@ -403,6 +409,8 @@ class PancakeToThaiDuongSyncService:
                 continue
             if order_id in local_processed_ids:
                 summary["skipped_local_duplicate"] += 1
+                if not normalized_manual_order_code and order_created_ts <= cursor_ts:
+                    summary["skipped_before_cursor"] += 1
                 self._mark_cancel_watch_order(
                     cancel_watch_store=cancel_watch_store,
                     order_id=order_id,
@@ -637,6 +645,8 @@ class PancakeToThaiDuongSyncService:
             )
             summary["created"] += 1
             summary["created_order_ids"].append(order_id)
+            if order_code:
+                summary["created_order_codes"].append(order_code)
             order_uid_paths = list(dict.fromkeys(
                 self._resolve_print_note_sync_cfg(cfg).get("order_uid_paths", [])
                 + self._resolve_sale_status_sync_cfg(cfg).get("order_uid_paths", [])
@@ -813,59 +823,26 @@ class PancakeToThaiDuongSyncService:
         )
 
     def build_message(self, report: dict[str, Any], trigger_label: str = "") -> str:
-        lines: list[str] = []
-        if trigger_label:
-            lines.append(trigger_label)
-        lines.extend(
-            [
-                "Đồng bộ Pancake -> Thái Dương",
-                f"Tổng quan: {'OK' if report.get('ok') else 'LỖI'}",
-                f"Tạo mới: {self._to_int(report.get('created')):,}",
-                f"Lỗi: {self._to_int(report.get('failed')):,}",
-                f"Ghi chú in đã cập nhật: {self._to_int(report.get('print_note_synced')):,}",
-                f"Ghi chú in lỗi: {self._to_int(report.get('print_note_failed')):,}",
-                f"Sale xác nhận đã cập nhật: {self._to_int(report.get('sale_status_synced')):,}",
-                f"Sale xác nhận lỗi: {self._to_int(report.get('sale_status_failed')):,}",
-                f"Dropo đã sửa trạng thái: {self._to_int(report.get('dropo_status_synced')):,}",
-                f"Dropo sửa trạng thái lỗi: {self._to_int(report.get('dropo_status_failed')):,}",
-                f"Thanh toán đã cập nhật: {self._to_int(report.get('payment_synced')):,}",
-                f"Thanh toán bỏ qua: {self._to_int(report.get('payment_skipped')):,}",
-                f"Thanh toán lỗi: {self._to_int(report.get('payment_failed')):,}",
-                f"Sản phẩm đã cập nhật: {self._to_int(report.get('products_synced')):,}",
-                f"Sản phẩm bỏ qua: {self._to_int(report.get('products_skipped')):,}",
-                f"Sản phẩm lỗi: {self._to_int(report.get('products_failed')):,}",
-                f"Pancake tự xác nhận: {self._to_int(report.get('pancake_auto_confirmed')):,}",
-                f"Pancake tự xác nhận lỗi: {self._to_int(report.get('pancake_auto_confirm_failed')):,}",
-                f"Pancake huỷ đã xử lý: {self._to_int(report.get('pancake_cancelled_processed')):,}",
-                f"Thái Dương huỷ đã cập nhật: {self._to_int(report.get('cancel_status_synced')):,}",
-                f"Thái Dương huỷ bỏ qua: {self._to_int(report.get('cancel_status_skipped')):,}",
-                f"Thái Dương huỷ không tìm thấy: {self._to_int(report.get('cancel_status_not_found')):,}",
-                f"Thái Dương huỷ lỗi: {self._to_int(report.get('cancel_status_failed')):,}",
-                f"Trùng local: {self._to_int(report.get('skipped_local_duplicate')):,}",
-                f"Trùng remote: {self._to_int(report.get('skipped_remote_duplicate')):,}",
-                f"Không map được: {self._to_int(report.get('skipped_unmapped')):,}",
-                f"Lỗi đã báo trước: {self._to_int(report.get('skipped_repeated_error')):,}",
-                f"Run: {report.get('run_path', '')}",
-            ]
+        ok = bool(report.get("ok")) and self._to_int(report.get("failed")) == 0
+        lines = [
+            f"{'✅ Đã đồng bộ' if ok else '❌ Đồng bộ lỗi'} Pancake → Thái Dương",
+            "Pancake → Thái Dương",
+            f"Đơn đã tạo: {self._to_int(report.get('created')):,}",
+        ]
+        codes = report.get("created_order_codes", [])
+        if isinstance(codes, list):
+            normalized_codes = [str(code).strip() for code in codes if str(code).strip()]
+        else:
+            normalized_codes = []
+        lines.append(f"Mã đơn đã đồng bộ: {', '.join(normalized_codes[:20]) or '-'}")
+        skipped_before_cursor = self._to_int(
+            report.get("skipped_before_cursor"),
+            fallback=self._to_int(report.get("skipped_local_duplicate")),
         )
-        order_links = report.get("created_order_links", [])
-        if isinstance(order_links, list) and order_links:
-            lines.append("")
-            lines.append("Link đơn Thái Dương:")
-            for link in order_links[:20]:
-                lines.append(f"- {self._short_text(str(link), limit=500)}")
+        lines.append(f"Đơn trước mốc bỏ qua: {skipped_before_cursor:,}")
         errors = report.get("errors", [])
         if isinstance(errors, list) and errors:
-            lines.append("")
-            lines.append("Lỗi chi tiết:")
-            max_lines = min(
-                max(1, self._to_int(report.get("notify_max_error_lines"), fallback=10)),
-                len(errors),
-            )
-            for item in errors[:max_lines]:
-                lines.append(f"- {self._short_text(str(item), limit=260)}")
-            if len(errors) > max_lines:
-                lines.append(f"- ... và {len(errors) - max_lines} lỗi khác")
+            lines.append(f"Lỗi: {self._short_text(str(errors[0]), limit=260)}")
         return "\n".join(lines)
 
     def _build_thai_duong_order_link(self, cfg: dict[str, Any], order_uid: str) -> str:

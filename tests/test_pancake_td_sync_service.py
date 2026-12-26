@@ -806,7 +806,8 @@ def test_sync_reports_thai_duong_order_link_when_created(tmp_path: Path) -> None
 
     expected_link = "https://tdffm.com/orders/list?orderUID=THA356_20260925_1"
     assert report["created_order_links"] == [expected_link]
-    assert expected_link in message
+    assert "JCTLINK01" in message
+    assert expected_link not in message
 
 
 def test_sync_pancake_cancelled_order_moves_thai_duong_to_draft_then_cancel(tmp_path: Path) -> None:
