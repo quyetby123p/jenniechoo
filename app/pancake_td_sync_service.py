@@ -1758,7 +1758,22 @@ class PancakeToThaiDuongSyncService:
         pancake_cfg = cfg.get("pancake", {}) if isinstance(cfg.get("pancake"), dict) else {}
         paths = self._as_list(pancake_cfg.get("order_code_paths"))
         if not paths:
-            paths = ["custom_id", "display_id", "code"]
+            paths = [
+                "custom_id",
+                "display_id",
+                "code",
+                "order_code",
+                "order_number",
+                "orderNumber",
+                "number",
+                "reference",
+                "order.custom_id",
+                "order.display_id",
+                "data.custom_id",
+                "data.display_id",
+                "data.order.custom_id",
+                "data.order.display_id",
+            ]
         value = self._extract_first_value(order, paths)
         return str(value or "").strip()
 
