@@ -7,6 +7,15 @@ def _service() -> PancakeToThaiDuongSyncService:
     return PancakeToThaiDuongSyncService.__new__(PancakeToThaiDuongSyncService)
 
 
+def test_extract_order_code_supports_pancake_order_code_field() -> None:
+    service = _service()
+
+    assert service._extract_order_code(
+        {"id": "internal-id", "order_code": "JC261213-221834"},
+        {"pancake": {}},
+    ) == "JC261213-221834"
+
+
 def test_build_message_uses_short_success_format() -> None:
     message = _service().build_message(
         {
