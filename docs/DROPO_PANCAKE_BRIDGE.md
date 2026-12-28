@@ -80,8 +80,8 @@ Mã thoát: `0` = ổn · `1` = có đơn lỗi · `2` = thiếu cấu hình.
 ## Chạy cloud khi tắt máy
 
 Cloudflare Worker là scheduler duy nhất và dispatch workflow
-`.github/workflows/dropo-jennie-pancake-bridge.yml` đúng 10 phút/lần (các phút
-`00/10/20/30/40/50`, giờ Việt Nam). Worker cũng dispatch
+`.github/workflows/dropo-jennie-pancake-bridge.yml` đúng 5 phút/lần (các phút
+`00/05/10/15/20/25/30/35/40/45/50/55`, giờ Việt Nam). Worker cũng dispatch
 `.github/workflows/pancake-jennie-choo-auto-confirm.yml` trong cùng phiên để đổi
 đơn `chờ xác nhận`. GitHub Actions chỉ giữ `workflow_dispatch` cho chạy tay;
 không dùng native cron để tránh chạy lệch phiên, chạy trùng và gửi mail lỗi lặp.

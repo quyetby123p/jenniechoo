@@ -254,7 +254,7 @@ function timestampMillis(timestamp) {
 
 function localDateParts(timestamp) {
   // Cloudflare normally supplies epoch milliseconds, but accepting ISO strings
-  // keeps the HCM 10-minute gate correct in replay/tests and future runtimes.
+  // keeps the HCM 5-minute gate correct in replay/tests and future runtimes.
   const local = new Date(timestampMillis(timestamp) + 7 * 60 * 60 * 1000);
   return {
     year: local.getUTCFullYear(),
@@ -279,6 +279,12 @@ function localHalfHourBucket(timestamp) {
 function localTenMinuteBucket(timestamp) {
   const parts = localDateParts(timestamp);
   const minute = Math.floor(parts.minute / 10) * 10;
+  return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}T${pad2(parts.hour)}:${pad2(minute)}`;
+}
+
+function localFiveMinuteBucket(timestamp) {
+  const parts = localDateParts(timestamp);
+  const minute = Math.floor(parts.minute / 5) * 5;
   return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}T${pad2(parts.hour)}:${pad2(minute)}`;
 }
 
@@ -327,7 +333,7 @@ function scheduleMarkPartsFromCloud(inputs, scheduledTime) {
   if (task === "jennie-pancake-bridge" || task === "jennie-pancake-auto-confirm") {
     return {
       task,
-      bucket: localTenMinuteBucket(scheduledTime),
+      bucket: localFiveMinuteBucket(scheduledTime),
     };
   }
   return {
@@ -460,7 +466,11 @@ function scheduledInputsFromCron(cron, scheduledTime) {
   switch (String(cron || "").trim()) {
     case "*/5 * * * *": {
       const inputs = [];
-      if (parts.minute % 10 === 0) {
+      // The Cloudflare trigger fires every 5 minutes. Dispatch the Sheet →
+      // Pancake bridge on every trigger so new web orders are picked up within
+      // the requested five-minute window, while GitHub concurrency prevents
+      // overlapping runs from creating duplicates.
+      if (parts.minute % 5 === 0) {
         inputs.push({
           task: "jennie-pancake-bridge",
           workflow_file: "dropo-jennie-pancake-bridge.yml",
@@ -522,7 +532,7 @@ function scheduledInputsFromCron(cron, scheduledTime) {
           });
         }
       }
-      return backupInputs;
+      return inputs.concat(backupInputs);
     }
     case "5 1 * * *":
       return [

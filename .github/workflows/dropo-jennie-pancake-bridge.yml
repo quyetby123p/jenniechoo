@@ -1,7 +1,7 @@
 name: Jennie Choo Dropo to Pancake
 
 on:
-  # Cloudflare Worker là scheduler duy nhất: dispatch đúng phiên 10 phút,
+  # Cloudflare Worker là scheduler duy nhất: dispatch đúng phiên 5 phút,
   # tránh lịch GitHub rời gây chạy trùng và gửi mail lỗi lặp.
   workflow_dispatch:
     inputs:
@@ -51,7 +51,7 @@ jobs:
       # người quản trị tick live trong workflow_dispatch.
       DROPO_PANCAKE_BRIDGE_DRY_RUN: "1"
       # Lỗi dữ liệu của một dòng được ghi vào Sheet để xử lý lại, không làm cả
-      # phiên đỏ và không phát mail thất bại lặp mỗi 10 phút.
+      # phiên đỏ và không phát mail thất bại lặp mỗi 5 phút.
       DROPO_PANCAKE_BRIDGE_FAIL_ON_ROW_ERRORS: "0"
 
     steps:
