@@ -111,3 +111,17 @@ def test_new_draft_only_writes_paused_children_and_exact_story(monkeypatch):
     assert draft(client, resume)["verified"]
     assert [w[1] for w in writes[4:]] == ["/act_10000/adsets", "/act_10000/ads"]
     assert writes[4][2]["campaign_id"] == "80001" and writes[5][2]["creative"]["creative_id"] == "80002"
+
+
+def test_creative_summary_does_not_return_messages_or_links():
+    c = Mock()
+    c.settings.meta_ad_account_id = "12345"
+    c._request.return_value = dict(id="22222",account_id="12345",call_to_action_type="MESSAGE_PAGE",
+        page_welcome_message="private", asset_feed_spec={"call_to_actions": [
+            {"type":"MESSAGE_PAGE","value":{"app_destination":"MESSENGER","link":"private"}}]})
+    summary = bridge.creative_summary(c,"22222")
+    assert summary["welcome"] and "private" not in json.dumps(summary)
+    assert summary["ctas"] == [("MESSAGE_PAGE","MESSENGER")]
+    c.settings.meta_ad_account_id = "54321"
+    with pytest.raises(ValueError):
+        bridge.creative_summary(c,"22222")

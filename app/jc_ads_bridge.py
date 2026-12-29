@@ -132,6 +132,31 @@ def reason(exc):
     return type(exc).__name__
 
 
+def creative_summary(c, node, *, reference=False):
+    from app.jc_reel_draft import read_node, require
+    account = c.settings.meta_ad_account_id
+    info = {}
+    if reference:
+        ad = read_node(c, node, "account_id,adset_id,creative{id}")
+        require(ad["account_id"] == account, "ad")
+        group = read_node(c, ad["adset_id"], "account_id,destination_type,optimization_goal,promoted_object")
+        require(group["account_id"] == account and group["promoted_object"]["page_id"] == c.settings.meta_page_id, "group")
+        info["destination"] = group["destination_type"]
+        node = ad["creative"]["id"]
+    cr = read_node(c, node, "account_id,object_story_id,effective_object_story_id,call_to_action_type,"
+                   "object_type,video_id,page_welcome_message,asset_feed_spec,instagram_user_id,object_story_spec")
+    require(cr["account_id"] == account, "account")
+    for key in ("object_story_id", "effective_object_story_id", "object_type", "video_id", "call_to_action_type"):
+        info[key] = cr.get(key)
+    feed = cr.get("asset_feed_spec") or {}
+    info.update(welcome=bool(cr.get("page_welcome_message")), instagram=bool(cr.get("instagram_user_id")),
+                story_fields=sorted(cr.get("object_story_spec") or {}), feed_fields=sorted(feed),
+                optimization=feed.get("optimization_type"), ct_types=feed.get("call_to_action_types"),
+                ctas=[(v.get("type"), (v.get("value") or {}).get("app_destination"))
+                      for v in feed.get("call_to_actions", [])])
+    return info
+
+
 def inspect(c, p):
     result = check_identity(c)
     today = datetime.now(ZoneInfo(result["account"]["timezone_name"])).date()
@@ -140,6 +165,7 @@ def inspect(c, p):
         post = original(c, p["reel"])
         story = post.object_story_id
         result["post"] = dict(story=story, video=post.video_id, text=post.message_text[:2400])
+        result["attachment"] = getattr(post, "video_attachment_type", "")
     except Exception as exc:
         result["post_error"] = reason(exc)
     checks = {
@@ -149,6 +175,9 @@ def inspect(c, p):
         "adsets": lambda: list(list_edge(c, "adsets", "id,campaign_id,name,effective_status,destination_type,"
                                         "optimization_goal,attribution_spec,daily_budget,promoted_object")),
     }
+    if p.get("diagnose"):
+        checks["creative"] = lambda: creative_summary(c, p["diagnose"])
+        checks["reference"] = lambda: creative_summary(c, p["reference"], reference=True)
     for key, read in checks.items():
         try:
             result[key] = read()
