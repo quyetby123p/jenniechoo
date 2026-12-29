@@ -88,7 +88,7 @@ def original(c, reel):
 
 
 def duplicates(c, reel, story):
-    fields = "id,campaign_id,adset_id,effective_status,creative{object_story_id,effective_object_story_id,video_id}"
+    fields = "id,campaign_id,adset_id,status,effective_status,creative{object_story_id,effective_object_story_id,video_id}"
     matches = []
     for ad in list_edge(c, "ads", fields):
         cr = ad.get("creative") or {}
@@ -179,22 +179,39 @@ def delivery(c, period, groups, dimension, window):
     return rows
 
 
+def audience_summary(t):
+    safe = {k: t[k] for k in ("age_min", "age_max", "age_range", "genders", "publisher_platforms",
+            "facebook_positions", "instagram_positions", "messenger_positions", "device_platforms",
+            "targeting_automation") if k in t}
+    safe["countries"] = (t.get("geo_locations") or {}).get("countries")
+    safe["interests"] = [i.get("name") for block in [t, *t.get("flexible_spec", [])]
+                         for i in block.get("interests", [])]
+    safe["fields"] = sorted(t)
+    return safe
+
+
+def matching_groups(c, result):
+    from app.jc_reel_draft import read_node, require
+    ids = {r["adset_id"] for r in result["duplicates"]}
+    require(len(ids) <= 20, "groups")
+    for item in sorted(ids):
+        group = read_node(c, item, "account_id,campaign_id,status,promoted_object,targeting")
+        require(group["account_id"] == c.settings.meta_ad_account_id and
+                group["promoted_object"]["page_id"] == c.settings.meta_page_id and
+                all(r["campaign_id"] == group["campaign_id"] for r in result["duplicates"]
+                    if r["adset_id"] == item), "identity")
+        result.setdefault("audiences", {})[item] = audience_summary(group["targeting"])
+        result.setdefault("configured", {})[item] = group["status"]
+
+
 def segments(c, result):
     groups = {s["id"] for s in result["adsets"]}
-    summary = {}
-    for s in list_edge(c, "adsets", "id,targeting"):
-        if s["id"] not in groups:
-            continue
-        t = s.get("targeting") or {}
-        safe = {k: t[k] for k in ("age_min", "age_max", "age_range", "genders", "publisher_platforms",
-                "facebook_positions", "instagram_positions", "messenger_positions", "device_platforms",
-                "targeting_automation") if k in t}
-        safe["countries"] = (t.get("geo_locations") or {}).get("countries")
-        safe["interests"] = [i.get("name") for block in [t, *t.get("flexible_spec", [])]
-                             for i in block.get("interests", [])]
-        safe["fields"] = sorted(t)
-        summary[s["id"]] = safe
-    result["audiences"] = summary
+    try:
+        for s in list_edge(c, "adsets", "id,targeting"):
+            if s["id"] in groups:
+                result.setdefault("audiences", {})[s["id"]] = audience_summary(s.get("targeting") or {})
+    except Exception as exc:
+        result["audiences_error"] = reason(exc)
     for period in result["periods"]:
         for dimension in ("age", "publisher_platform,platform_position"):
             for window in ("unified", "1d_click"):
@@ -233,7 +250,7 @@ def inspect(c, p):
             result[key + "_error"] = reason(exc)
     active = {row["id"] for row in result.get("campaigns", []) if row["effective_status"] == "ACTIVE"}
     recent = {row["campaign_id"] for block in result.get("periods", []) for row in block["rows"]}
-    if p.get("segments") is True:
+    if p.get("segments") is True or p.get("diagnose"):
         recent.update(ad["campaign_id"] for ad in result.get("duplicates", []))
     for key, field in (("campaigns", "id"), ("adsets", "campaign_id")):
         if key in result:
@@ -246,6 +263,11 @@ def inspect(c, p):
             segments(c, result)
         except Exception as exc:
             result["segments_error"] = reason(exc)
+    if p.get("diagnose") and result.get("duplicates"):
+        try:
+            matching_groups(c, result)
+        except Exception as exc:
+            result["matching_groups_error"] = reason(exc)
     return result
 
 

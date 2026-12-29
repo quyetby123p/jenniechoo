@@ -54,6 +54,23 @@ def test_inspect_original_and_history():
         bridge.original(c, "88888888")
 
 
+def test_read_matching_groups_without_full_targeting_export():
+    c = Mock()
+    c.settings.meta_ad_account_id = "10000"
+    c.settings.meta_page_id = "20000"
+    row = dict(id="30000", account_id="10000", campaign_id="40000", status="PAUSED",
+               promoted_object={"page_id":"20000"}, targeting={"age_min":22, "custom_audiences":[{"id":"secret"}]})
+    c._request.return_value = row
+    result = dict(duplicates=[dict(adset_id="30000", campaign_id="40000")])
+    bridge.matching_groups(c, result)
+    assert c._request.call_args.args == ("GET", "/30000")
+    assert result["audiences"]["30000"]["age_min"] == 22
+    assert result["configured"] == {"30000":"PAUSED"}
+    assert "secret" not in json.dumps(result)
+    with patch.dict(row, account_id="22222"), pytest.raises(ValueError):
+        bridge.matching_groups(c, result)
+
+
 def test_delivery_separate_breakdowns_and_attribution():
     period = dict(since="2026-01-01", until="2026-01-02")
     c = Mock(ad_account_id="act_123")
