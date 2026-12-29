@@ -52,3 +52,51 @@ def test_inspect_original_and_history():
     assert result["periods"][1]["period"]["until"] < result["periods"][0]["period"]["since"]
     with pytest.raises(ValueError):
         bridge.original(c, "88888888")
+
+
+def test_new_draft_only_writes_paused_children_and_exact_story(monkeypatch):
+    from app.jc_reel_draft import draft
+    for key, val in dict(META_AD_ACCOUNT_ID="10000", META_PAGE_ID="20000", META_ACCESS_TOKEN="fake",
+                         META_API_VERSION="v22.0").items():
+        monkeypatch.setenv(key, val)
+    p = dict(status="PAUSED", destination="MESSENGER", account="10000", page="20000", reel="345678",
+             story="20000_567891", sources=["30555"], budget=123000, sku="JCV001", media_owner="Test",
+             template="Chào JC")
+    client = bridge.client_for(p)
+    client.resolve_post = Mock(return_value=SimpleNamespace(object_story_id=p["story"], video_id=p["reel"],
+                                page_id=p["page"], message_text="#JCV001 #Daily"))
+    items = {"/act_10000": dict(id="act_10000", currency="VND", account_status=1),
+             "/20000": dict(id="20000"), "/act_10000/ads": dict(data=[]),
+             "/30555": dict(id="30555", account_id="10000", name="Demo | Audience",
+               destination_type="MESSAGING_INSTAGRAM_DIRECT_MESSENGER", optimization_goal="MESSAGING_PURCHASE_CONVERSION",
+               promoted_object={"page_id": "20000"}, targeting={"geo_locations": {"countries": ["TH"]}})}
+    writes = []
+    def request(method, path, **kwargs):
+        if method == "GET":
+            return items[path]
+        writes.append((method, path, kwargs["data"]))
+        node = str(80000 + len(writes))
+        items["/" + node] = dict(kwargs["data"], id=node, account_id="10000")
+        if path.endswith("/ads"):
+            items["/" + node]["creative"] = {"id": kwargs["data"]["creative"]["creative_id"]}
+        return {"id": node}
+    client._request = request
+    for bad in (dict(status="ACTIVE"), dict(story="20000_10"), dict(sku="JCV002"), dict(budget=-1),
+                dict(destination="WEBSITE"), dict(sources=["30555", "30555"])):
+        assert draft(client, dict(p, **bad))["verified"] is False
+        assert not writes
+    items["/act_10000/ads"]["data"] = [{"creative": {"effective_object_story_id": p["story"]}}]
+    assert draft(client, p)["blocked"] == "duplicates"
+    assert not writes
+    items["/act_10000/ads"]["data"] = []
+    result = draft(client, p)
+    assert result["verified"], result
+    assert result["ad_name"].endswith("|Test")
+    assert [x[:2] for x in writes] == [("POST", "/act_10000/" + e)
+                                     for e in ("campaigns", "adcreatives", "adsets", "ads")]
+    assert all("PAUSED" == obj["status"] for _, path, obj in writes if not path.endswith("creatives"))
+    assert writes[0][2]["daily_budget"] == p["budget"]
+    assert writes[1][2]["object_story_id"] == p["story"]
+    assert "object_story_spec" not in writes[1][2]
+    assert writes[2][2]["destination_type"] == "MESSENGER"
+    assert writes[2][2]["campaign_id"] == "80001" and writes[3][2]["adset_id"] == "80003"

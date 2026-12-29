@@ -171,6 +171,9 @@ def execute(p):
         raise ValueError("Request")
     if p["op"] == "inspect":
         return inspect(client_for(p), p)
+    if p["op"] == "draft_reel":
+        from app.jc_reel_draft import draft
+        return draft(client_for(p), p)
     raise ValueError("Unsupported operation")
 
 
