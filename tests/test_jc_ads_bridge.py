@@ -77,6 +77,8 @@ def test_new_draft_only_writes_paused_children_and_exact_story(monkeypatch):
         writes.append((method, path, kwargs["data"]))
         node = str(80000 + len(writes))
         items["/" + node] = dict(kwargs["data"], id=node, account_id="10000")
+        if path.endswith("adcreatives"):
+            items["/"+node].update(video_id=p["reel"], call_to_action_type=kwargs["data"]["call_to_action"]["type"])
         if path.endswith("/ads"):
             items["/" + node]["creative"] = {"id": kwargs["data"]["creative"]["creative_id"]}
         return {"id": node}
@@ -111,6 +113,16 @@ def test_new_draft_only_writes_paused_children_and_exact_story(monkeypatch):
     assert draft(client, resume)["verified"]
     assert [w[1] for w in writes[4:]] == ["/act_10000/adsets", "/act_10000/ads"]
     assert writes[4][2]["campaign_id"] == "80001" and writes[5][2]["creative"]["creative_id"] == "80002"
+    fix = dict(p, repair="b"*32, partial={"campaign":"80001","creative":"80002","adset":"80003"})
+    items["/80002"]["call_to_action_type"] = None
+    items["/80003/ads"] = {"data":[{"id":"80004"}]}
+    assert draft(client,fix)["stage"]=="verify_empty_adset" and len(writes)==6
+    items["/80003/ads"] = {"data":[]}
+    result = draft(client,fix)
+    assert result["verified"] and result["cta"]=="MESSAGE_PAGE"
+    assert [w[1] for w in writes[6:]] == ["/act_10000/adcreatives", "/act_10000/ads"]
+    assert writes[6][2]["call_to_action"]=={"type":"MESSAGE_PAGE","value":{"app_destination":"MESSENGER"}}
+    assert writes[7][2]["adset_id"]=="80003"
 
 
 def test_creative_summary_does_not_return_messages_or_links():

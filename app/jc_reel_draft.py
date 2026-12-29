@@ -65,6 +65,21 @@ def prepare(p, post):
     return plan, ad
 
 
+def verified_group(c, group, campaign, data):
+    row = read_node(c, group, "campaign_id,status,destination_type,optimization_goal,promoted_object,attribution_spec")
+    require(row["campaign_id"] == campaign and row["status"] == "PAUSED"
+            and row["destination_type"] == "MESSENGER" and row["promoted_object"]["page_id"] == data["promoted_object"]["page_id"]
+            and row["optimization_goal"] == data["optimization_goal"], "verify_adset")
+    return row
+
+
+def checked_story(c, creative, post):
+    cr = read_node(c, creative, "object_story_id,effective_object_story_id,call_to_action_type,video_id")
+    stories = {cr.get(k) for k in ("object_story_id", "effective_object_story_id") if cr.get(k)}
+    require(stories == {post.object_story_id} and cr.get("video_id") == post.video_id, "verify_creative")
+    return cr.get("call_to_action_type")
+
+
 def draft(c, p):
     made = {"adsets": [], "ads": [], "creatives": []}
     stage = "profile"
@@ -96,36 +111,47 @@ def draft(c, p):
             return {"blocked": stage, "matches": matches}
         stage = "campaign"
         partial = p.get("partial")
-        require(("resume" in p) == bool(partial), "resume")
+        repair = "repair" in p
+        require((("resume" in p) + repair) == int(bool(partial))
+                and repair == bool((partial or {}).get("adset")), "resume")
         campaign = made["campaign"] = partial["campaign"] if partial else c.create_campaign(plan)
         stage = "verify_campaign"
         saved = read_node(c, campaign, "account_id,status,daily_budget,objective,name")
         require(str(saved["account_id"]) == c.settings.meta_ad_account_id and saved["status"] == "PAUSED"
                 and int(saved["daily_budget"]) == p["budget"] and saved["objective"] == plan.objective
                 and saved["name"] == plan.campaign_name, stage)
-        if partial:
+        if repair:
+            stage = "verify_empty_adset"
+            require(len(groups) == 1, stage)
+            group = partial["adset"]
+            verified_group(c, group, campaign, groups[0][1])
+            children = c._request("GET", f"/{group}/ads", params={"fields": "id", "limit": 1})
+            require(children["data"] == [] and not children.get("paging", {}).get("next"), stage)
+            require(not checked_story(c, partial["creative"], post), "existing_cta")
+        elif partial:
             stage = "verify_empty"
             children = c._request("GET", f"/{campaign}/adsets", params={"fields": "id", "limit": 1})
             require(children["data"] == [] and not children.get("paging", {}).get("next"), stage)
         stage = "creative"
-        creative = (partial["creative"] if partial else
-                    c.create_ad_creative(plan, groups[0][0], post, destination_type_override="MESSENGER"))
+        # A welcome message alone doesn't supply the Messenger action. Keep
+        # the exact post, never upload video_data or update an existing object.
+        cta = {"type": "MESSAGE_PAGE", "value": {"app_destination": "MESSENGER"}}
+        creative = (partial["creative"] if partial and not repair else
+                    c.create_ad_creative(plan, groups[0][0], post, destination_type_override="MESSENGER",
+                                         extra_payload_overrides={"call_to_action": cta}))
         made["creatives"].append(creative)
         stage = "verify_creative"
-        cr = read_node(c, creative, "object_story_id,effective_object_story_id")
-        stories = {cr.get(k) for k in ("object_story_id", "effective_object_story_id") if cr.get(k)}
-        require(stories == {post.object_story_id}, stage)
+        recorded = checked_story(c, creative, post)
+        require(recorded in (None, "MESSAGE_PAGE"), stage)
         windows = []
         for slot, data in groups:
             stage = "adset"
             # One create only. Never retry with a different destination.
-            group = c._request("POST", f"/{c.ad_account_id}/adsets", data=dict(data, campaign_id=campaign))["id"]
+            group = (partial["adset"] if repair else
+                     c._request("POST", f"/{c.ad_account_id}/adsets", data=dict(data, campaign_id=campaign))["id"])
             made["adsets"].append(group)
             stage = "verify_adset"
-            row = read_node(c, group, "campaign_id,status,destination_type,optimization_goal,promoted_object,attribution_spec")
-            require(row["campaign_id"] == campaign and row["status"] == "PAUSED"
-                    and row["destination_type"] == "MESSENGER" and row["promoted_object"]["page_id"] == post.page_id
-                    and row["optimization_goal"] == data["optimization_goal"], stage)
+            row = verified_group(c, group, campaign, data)
             windows.append(row.get("attribution_spec"))
             stage = "ad"
             ad = c.create_ad(plan, slot, group, creative, destination_type_override="MESSENGER")
@@ -137,12 +163,14 @@ def draft(c, p):
         return dict(verified=True, created=made, status="PAUSED", name=saved["name"], budget=int(saved["daily_budget"]),
                     story=post.object_story_id, ad_name=ad_name, audiences=[slot.label for slot, _ in groups],
                     destination="MESSENGER", template=plan.message_template_name,
-                    requested_click_days=1, attribution_readback=windows)
+                    requested_click_days=1, attribution_readback=windows, cta=recorded)
     except Exception as exc:
         # No blind retries or destructive actions on ambiguous Graph writes.
         # Return the IDs of only this attempt for inspection and cleanup.
         detail = re.findall(r"\b(?:sub)?code=\d+", str(exc))
         failed = dict(verified=False, created=made, stage=stage, problem=reason(exc), codes=detail)
+        if "recorded" in locals():
+            failed["cta"] = recorded
         if isinstance(exc, MetaApiError) and re.match(r"Meta API loi \(4\d\d\):", str(exc)):
             msg = str(exc)[:350]
             if not re.search(r"(?i)https?://|access.token|bearer|[\w-]{40,}", msg):
