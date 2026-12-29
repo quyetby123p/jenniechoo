@@ -54,6 +54,23 @@ def test_inspect_original_and_history():
         bridge.original(c, "88888888")
 
 
+def test_delivery_separate_breakdowns_and_attribution():
+    period = dict(since="2026-01-01", until="2026-01-02")
+    c = Mock(ad_account_id="act_123")
+    row = dict(adset_id="demo", date_start=period["since"], date_stop=period["until"],
+               spend="100", age="35-44", publisher_platform="facebook", platform_position="feed",
+               actions=[{"action_type":"onsite_conversion.purchase","1d_click":"1","value":"2"}])
+    c._request.return_value = dict(data=[row, dict(row, adset_id="foreign")])
+    assert bridge.delivery(c, period, {"demo"}, "age", "unified") == [
+        ["demo","35-44","100","2",None,None]]
+    assert c._request.call_args.args[0] == "GET"
+    assert bridge.delivery(c, period, {"demo"}, "publisher_platform,platform_position", "1d_click") == [
+        ["demo","facebook","feed","100","1",None,None]]
+    assert "use_unified_attribution_setting" not in c._request.call_args.kwargs["params"]
+    with pytest.raises(ValueError):
+        bridge.delivery(c, dict(period, until="2026-01-03"), {"demo"}, "age", "unified")
+
+
 def test_new_draft_only_writes_paused_children_and_exact_story(monkeypatch):
     from app.jc_reel_draft import draft
     for key, val in dict(META_AD_ACCOUNT_ID="10000", META_PAGE_ID="20000", META_ACCESS_TOKEN="fake",

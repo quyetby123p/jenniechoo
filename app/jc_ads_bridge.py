@@ -51,7 +51,7 @@ def client_for(p):
 
 def list_edge(c, edge, fields, **params):
     cursor = set()
-    params.update(fields=fields, limit=100)
+    params.update(fields=fields, limit=400 if "breakdowns" in params else 100)
     while True:
         page = c._request("GET", f"/{c.ad_account_id}/{edge}", params=params)
         yield from page["data"]
@@ -157,6 +157,54 @@ def creative_summary(c, node, *, reference=False):
     return info
 
 
+def delivery(c, period, groups, dimension, window):
+    """Read independent, additive spend and action breakdowns. Never join the two dimensions."""
+    fields = "adset_id,spend,actions"
+    options = (dict(use_unified_attribution_setting="true") if window == "unified"
+               else dict(action_attribution_windows=json.dumps(["1d_click"])))
+    rows = []
+    for row in list_edge(c, "insights", fields, level="adset", time_range=json.dumps(period),
+                         breakdowns=dimension, **options):
+        if row["adset_id"] not in groups:
+            continue
+        if (row["date_start"], row["date_stop"]) != (period["since"], period["until"]):
+            raise ValueError("dates")
+        events = {a["action_type"]: a for a in row.get("actions", [])}
+        values = [events.get(k, {}).get("value" if window == "unified" else "1d_click")
+                  for k in ("onsite_conversion.purchase", "omni_purchase",
+                            "offsite_conversion.fb_pixel_purchase")]
+        if float(row.get("spend") or 0) > 0 or any(values):
+            rows.append([row["adset_id"], *(row.get(k) for k in dimension.split(",")),
+                         row.get("spend"), *values])
+    return rows
+
+
+def segments(c, result):
+    groups = {s["id"] for s in result["adsets"]}
+    summary = {}
+    for s in list_edge(c, "adsets", "id,targeting"):
+        if s["id"] not in groups:
+            continue
+        t = s.get("targeting") or {}
+        safe = {k: t[k] for k in ("age_min", "age_max", "age_range", "genders", "publisher_platforms",
+                "facebook_positions", "instagram_positions", "messenger_positions", "device_platforms",
+                "targeting_automation") if k in t}
+        safe["countries"] = (t.get("geo_locations") or {}).get("countries")
+        safe["interests"] = [i.get("name") for block in [t, *t.get("flexible_spec", [])]
+                             for i in block.get("interests", [])]
+        safe["fields"] = sorted(t)
+        summary[s["id"]] = safe
+    result["audiences"] = summary
+    for period in result["periods"]:
+        for dimension in ("age", "publisher_platform,platform_position"):
+            for window in ("unified", "1d_click"):
+                key = ("age" if dimension == "age" else "placement") + "_" + window
+                try:
+                    period[key] = delivery(c, period["period"], groups, dimension, window)
+                except Exception as exc:
+                    period[key + "_error"] = reason(exc)
+
+
 def inspect(c, p):
     result = check_identity(c)
     today = datetime.now(ZoneInfo(result["account"]["timezone_name"])).date()
@@ -185,12 +233,19 @@ def inspect(c, p):
             result[key + "_error"] = reason(exc)
     active = {row["id"] for row in result.get("campaigns", []) if row["effective_status"] == "ACTIVE"}
     recent = {row["campaign_id"] for block in result.get("periods", []) for row in block["rows"]}
+    if p.get("segments") is True:
+        recent.update(ad["campaign_id"] for ad in result.get("duplicates", []))
     for key, field in (("campaigns", "id"), ("adsets", "campaign_id")):
         if key in result:
             result[key] = [r for r in result[key] if r[field] in active | recent]
     for row in result.get("adsets", []):
         row["promoted_object"] = {k: v for k, v in (row.get("promoted_object") or {}).items()
                                   if k in ("custom_event_type", "page_id", "pixel_id")}
+    if p.get("segments") is True:
+        try:
+            segments(c, result)
+        except Exception as exc:
+            result["segments_error"] = reason(exc)
     return result
 
 
