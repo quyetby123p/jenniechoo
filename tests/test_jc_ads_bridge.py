@@ -159,6 +159,22 @@ def test_new_draft_only_writes_paused_children_and_exact_story(monkeypatch):
     assert writes[7][2]["adset_id"]=="80003"
 
 
+def test_greeting_compares_content_id_and_separate_followup():
+    import app
+    from pathlib import Path
+    config = json.loads((Path(app.__file__).resolve().parents[1] / "config" /
+                         "message_templates.json").read_text(encoding="utf-8-sig"))
+    raw = config["templates"][config["default_template_name"]]["creative_patch"]["page_welcome_message"]
+    assert bridge.greeting_check(json.dumps(raw))["complete_match"]
+    assert bridge.greeting_check(raw)["match"]
+    assert not bridge.greeting_check(dict(raw,template_id="wrong"))["match"]
+    assert not bridge.greeting_check("bad")["match"]
+    assert not bridge.greeting_check(dict(raw,reengagement={"text":"other"}))["reminder_matches"]
+    raw["text_format"]["message"]["text"] = "different"
+    assert not bridge.greeting_check(raw)["match"]
+    assert "different" not in json.dumps(bridge.greeting_check(raw))
+
+
 def test_creative_summary_does_not_return_messages_or_links():
     c = Mock()
     c.settings.meta_ad_account_id = "12345"

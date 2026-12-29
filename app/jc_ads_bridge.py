@@ -132,6 +132,40 @@ def reason(exc):
     return type(exc).__name__
 
 
+def greeting_check(raw):
+    """Compare the actual rendered greeting and reminder without returning private message bodies."""
+    import app
+    config = json.loads((Path(app.__file__).resolve().parents[1] / "config" /
+                         "message_templates.json").read_text(encoding="utf-8-sig"))
+    label = config["default_template_name"]
+    expected = config["templates"][label]["creative_patch"]["page_welcome_message"]
+    try:
+        actual = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        actual = None
+    if not isinstance(actual, dict):
+        return {"match": False, "parsed": False}
+    media = actual.get("media_type")
+    current = actual.get("text_format") or {}
+    standard = expected["text_format"]
+    text = (current.get("message") or {}).get("text")
+    reminder = (actual.get("reengagement") or {}).get("text")
+    same = (media == expected["media_type"] == "text" and
+            actual.get("landing_screen_type") == expected["landing_screen_type"] and
+            actual.get("type") == expected["type"] and
+            str(actual.get("template_id")) == str(expected["template_id"]) and
+            current.get("customer_action_type") == standard.get("customer_action_type") and
+            bool(text) and text == standard["message"]["text"])
+    return dict(match=same, parsed=True, template=label if same else None,
+                template_id_match=str(actual.get("template_id")) == str(expected["template_id"]),
+                greeting_match=bool(text) and text == standard["message"]["text"],
+                media=media if media in ("text","image","video") else None,
+                reminder_matches=reminder == expected["reengagement"]["text"],
+                reminder_disabled=actual.get("reengagement_disabled"),
+                complete_match=actual == expected,
+                digest=hashlib.sha256(json.dumps(actual, sort_keys=True).encode()).hexdigest())
+
+
 def creative_summary(c, node, *, reference=False):
     from app.jc_reel_draft import read_node, require
     account = c.settings.meta_ad_account_id
@@ -149,6 +183,7 @@ def creative_summary(c, node, *, reference=False):
     for key in ("object_story_id", "effective_object_story_id", "object_type", "video_id", "call_to_action_type"):
         info[key] = cr.get(key)
     feed = cr.get("asset_feed_spec") or {}
+    info["greeting"] = greeting_check(cr.get("page_welcome_message"))
     info.update(welcome=bool(cr.get("page_welcome_message")), instagram=bool(cr.get("instagram_user_id")),
                 story_fields=sorted(cr.get("object_story_spec") or {}), feed_fields=sorted(feed),
                 optimization=feed.get("optimization_type"), ct_types=feed.get("call_to_action_types"),
