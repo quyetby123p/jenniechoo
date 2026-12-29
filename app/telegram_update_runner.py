@@ -43,6 +43,8 @@ def _decode_update_payload(args: argparse.Namespace) -> dict[str, Any]:
     payload = json.loads(raw)
     if not isinstance(payload, dict):
         raise ValueError("Telegram update payload must be a JSON object.")
+    if set(payload) == {"jc_ads_ticket"} and args.bot == "main" and not args.validate_only:
+        return payload
     if "update_id" not in payload:
         raise ValueError("Telegram update payload is missing update_id.")
     return payload
@@ -131,6 +133,11 @@ def main() -> int:
     args = parser.parse_args()
     try:
         payload = _decode_update_payload(args)
+        if set(payload) == {"jc_ads_ticket"}:
+            # Private, single-use companion job. Never construct a Telegram
+            # user update or route it through the standard campaign planner.
+            from app.jc_ads_bridge import run_ticket
+            return run_ticket(payload["jc_ads_ticket"])
         return asyncio.run(
             run_update_for_bot(
                 payload,
