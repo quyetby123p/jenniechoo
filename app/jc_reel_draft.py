@@ -119,6 +119,34 @@ def verify_anchor(c, p, plan, data):
     return campaign
 
 
+def planned_target(t, selection):
+    """Allow only explicit age preferences and feed delivery on a compatible source."""
+    require(set(selection) == {"minimum", "preferred", "placement", "interests", "genders"}, "selection")
+    ages, minimum = selection["preferred"], selection["minimum"]
+    require(isinstance(ages, list) and len(ages) == 2 and all(type(a) is int for a in ages)
+            and type(minimum) is int and 18 <= t["age_min"] <= minimum <= 25
+            and minimum <= ages[0] < ages[1] <= t["age_max"] == 65, "age")
+    require(t["targeting_automation"] == {"advantage_audience": 1} and t["genders"] == selection["genders"]
+            and not set(t).difference({"age_min", "age_max", "age_range", "genders", "geo_locations",
+                "flexible_spec", "targeting_automation", "brand_safety_content_filter_levels"}), "scope")
+    interests = [i["name"] for block in t["flexible_spec"] for i in block["interests"]]
+    require(interests and sorted(interests) == sorted(selection["interests"]), "source_changed")
+    require(selection["placement"] == "facebook_feed", "placement")
+    return dict(t, age_min=minimum, age_range=ages, publisher_platforms=["facebook"],
+                facebook_positions=["feed"])
+
+
+def verify_target(actual, expected):
+    keys = ("age_min", "age_max", "age_range", "genders", "publisher_platforms", "facebook_positions")
+    require(all(actual[k] == expected[k] for k in keys)
+            and actual["targeting_automation"]["advantage_audience"] == 1
+            and actual["geo_locations"]["countries"] == expected["geo_locations"]["countries"], "delivery")
+    def interests(t):
+        return sorted(i["id"] for block in t["flexible_spec"] for i in block["interests"])
+    require(interests(actual) == interests(expected), "interests")
+    return {k: actual[k] for k in keys}
+
+
 def extend(c, p):
     """Add one paused group and ad to a verified draft. Reuse its exact creative."""
     made = {"adsets": [], "ads": [], "creatives": []}
@@ -133,6 +161,10 @@ def extend(c, p):
         seed = select_audience(c, p["sources"][0])
         (slot, data), = configure_groups(c, [seed], plan, post, name)
         require(slot.label == p["label"] and seed["id"] != base["adset"], stage)
+        delivery = None
+        if "selection" in p:
+            stage = "plan_target"
+            data["targeting"] = planned_target(seed["targeting"], p["selection"])
         stage = "check_reel"
         matches = duplicates(c, p["reel"], p["story"])
         require(len(matches) == 1 and matches[0]["id"] == base["ad"] and
@@ -154,6 +186,9 @@ def extend(c, p):
         stage = "verify_group"
         new_group = verified_group(c, group, base["campaign"], data)
         require(new_group.get("attribution_spec") == data["attribution_spec"], stage)
+        if "selection" in p:
+            stage = "verify_target"
+            delivery = verify_target(read_node(c, group, "targeting")["targeting"], data["targeting"])
         require_children(c, group, "ads", [])
         stage = "add_ad"
         ad = c.create_ad(plan, slot, group, base["creative"], destination_type_override="MESSENGER")
@@ -166,7 +201,7 @@ def extend(c, p):
         stage = "verify_unchanged"
         require(verify_anchor(c, p, plan, data) == before, stage)
         require(read_node(c, base["adset"], "name,targeting") == original_group, stage)
-        return dict(verified=True, status="PAUSED", created=made, reused_creative=base["creative"],
+        return dict(verified=True, status="PAUSED", created=made, reused_creative=base["creative"], delivery=delivery,
                     campaign=base["campaign"], name=before["name"], budget=int(before["daily_budget"]),
                     previous_adset=base["adset"], previous_ad=base["ad"], original_unchanged=True,
                     ad_name=name, audience=slot.label, story=p["story"], destination=new_group["destination_type"],

@@ -156,6 +156,27 @@ def test_creative_summary_does_not_return_messages_or_links():
         bridge.creative_summary(c,"22222")
 
 
+def test_age_and_placement_limited_to_new_group():
+    from app.jc_reel_draft import planned_target, verify_target
+    audience = dict(age_min=20, age_max=65, age_range=[20, 45], genders=[2],
+                    geo_locations={"countries":["TH"]}, targeting_automation={"advantage_audience":1},
+                    flexible_spec=[{"interests":[{"id":"101","name":"Sample"}]}])
+    options = dict(minimum=23, preferred=[30, 60], placement="facebook_feed",
+                   genders=[2], interests=["Sample"])
+    for invalid in (dict(minimum=17), dict(preferred=[40, 20]), dict(placement="auto"),
+                    dict(status="ACTIVE"), dict(interests=["Different"]), dict(genders=[1])):
+        with pytest.raises(ValueError):
+            planned_target(audience, dict(options, **invalid))
+    chosen = planned_target(audience, options)
+    assert "facebook_positions" not in audience and audience["age_range"] == [20, 45]
+    assert chosen["age_min"] == 23 and chosen["age_range"] == [30, 60]
+    assert verify_target(chosen, chosen)["facebook_positions"] == ["feed"]
+    with pytest.raises(ValueError):
+        verify_target(dict(chosen, age_range=[20, 45]), chosen)
+    with pytest.raises(ValueError):
+        verify_target(dict(chosen, publisher_platforms=["facebook","instagram"]), chosen)
+
+
 def test_extend_verifies_before_writing_and_reuses_original_creative(monkeypatch):
     from app.jc_reel_draft import extend, prepare
     for key, val in dict(META_AD_ACCOUNT_ID="10000", META_PAGE_ID="20000", META_ACCESS_TOKEN="fake",
