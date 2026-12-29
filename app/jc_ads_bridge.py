@@ -306,12 +306,115 @@ def inspect(c, p):
     return result
 
 
+def activate_extension(c, p):
+    """One approved group in the signed two-group draft. No editing or generic publish API."""
+    from app.jc_reel_draft import read_node, require
+    stage = "scope"
+    changed = []
+    try:
+        def valid_time():
+            require(0 < p["expires"] - time.time() <= 1800, "expired")
+        valid_time()
+        x = p["extension"]
+        camp, group, ad = p["campaign"], p["group"], p["ad"]
+        other, prior, creative = x["previous_adset"], x["previous_ad"], x["reused_creative"]
+        require(p["approval"] == "ONLY_THIS_GROUP_NOW" and x["verified"] is True
+                and x["original_unchanged"] is True and x["status"] == "PAUSED"
+                and x["campaign"] == camp and x["destination"] == "MESSENGER"
+                and x["created"] == {"adsets":[group], "ads":[ad], "creatives":[]}
+                and x["budget"] == p["budget"] > 0 and len({camp, group, ad, other, prior, creative}) == 6
+                and all(re.fullmatch(r"[1-9]\d{4,24}", v) for v in (camp,group,ad,other,prior,creative)), stage)
+        stage = "identity"
+        identity = check_identity(c)
+        require(identity["account"]["account_status"] == 1 and
+                identity["account"]["timezone_name"] == p["zone"], stage)
+        post = original(c, p["reel"])
+        require(post.video_id == p["reel"] and post.object_story_id == x["story"], stage)
+
+        def children(edge, fields, expected):
+            page = c._request("GET", f"/{camp}/{edge}", params={"fields":"id,status,effective_status," + fields,
+                                                               "limit":3})
+            rows = {obj["id"]:obj for obj in page["data"]}
+            require(set(rows) == expected and len(page["data"]) == 2
+                    and not page.get("paging", {}).get("next"), edge)
+            return rows
+
+        def snapshot(active):
+            row = read_node(c, camp, "account_id,name,status,effective_status,daily_budget,objective")
+            require(row["account_id"] == p["account"] and row["name"] == x["name"]
+                    and int(row["daily_budget"]) == p["budget"] and row["objective"] == "OUTCOME_ENGAGEMENT", "camp")
+            groups = children("adsets", "campaign_id,name,destination_type,optimization_goal,promoted_object,"
+                              "attribution_spec,targeting,start_time,end_time", {group,other})
+            ads = children("ads","adset_id,campaign_id,name,creative{id}",{ad,prior})
+            for gid, aid in ((group,ad),(other,prior)):
+                g, a = groups[gid], ads[aid]
+                require(a["adset_id"] == gid and a["campaign_id"] == g["campaign_id"] == camp and
+                        a["creative"]["id"] == creative and a["name"] == x["ad_name"], "ad")
+                require(g["destination_type"] == "MESSENGER" and g["promoted_object"]["page_id"] == p["page"]
+                        and g["optimization_goal"] == "MESSAGING_PURCHASE_CONVERSION"
+                        and g["attribution_spec"] == [{"event_type":"CLICK_THROUGH","window_days":1}]
+                        and g["name"] == p["names"][gid] and audience_summary(g["targeting"]) == p["audiences"][gid],
+                        "group")
+                if gid == group:
+                    require(g["name"] == x["name"] + " - " + x["audience"] and x["delivery"]
+                            and all(g["targeting"][k] == v for k,v in x["delivery"].items()), "audience")
+            tree = {camp:row, **groups, **ads}
+            for obj, item in tree.items():
+                require(item["status"] == ("ACTIVE" if obj in active else "PAUSED"), "state")
+                if obj not in active:
+                    require(item["effective_status"] == "PAUSED", "effective")
+            cr = creative_summary(c, creative)
+            require(cr["call_to_action_type"] == "MESSAGE_PAGE" and cr["effective_object_story_id"] == x["story"]
+                    and cr["object_story_id"] == x["story"] and cr["video_id"] == p["reel"]
+                    and cr["greeting"].get("complete_match") is True and cr["greeting"].get("match") is True
+                    and cr["greeting"]["digest"] == p["greeting_digest"], "greeting")
+            return dict(status={i:item["status"] for i,item in tree.items()},
+                        effective={i:item["effective_status"] for i,item in tree.items()},
+                        template=cr["greeting"]["template"], budget=int(row["daily_budget"]),
+                        start=groups[group].get("start_time"), end=groups[group].get("end_time"))
+
+        stage = "verify_draft"
+        snapshot(set())
+        stage = "duplicates"
+        matches = duplicates(c, p["reel"], x["story"])
+        require({item["id"] for item in matches} == {prior,ad} and len(matches)==2, stage)
+        for node, step in ((ad,"activate_ad"),(group,"activate_group"),(camp,"activate_campaign")):
+            if node == camp:
+                stage = "verify_before_campaign"
+                for delay in (1, 4, 8):
+                    time.sleep(delay)
+                    try:
+                        snapshot({ad,group})
+                        break
+                    except Exception:
+                        if delay == 8:
+                            raise
+            stage = step
+            valid_time()
+            c.update_status(node, "ACTIVE")
+            changed.append(node)
+        stage = "confirm"
+        for delay in (0, 3, 6):
+            if delay:
+                time.sleep(delay)
+            try:
+                return dict(verified=True, changed=changed, **snapshot({ad,group,camp}))
+            except Exception:
+                if delay == 6:
+                    raise
+    except Exception as exc:
+        return dict(verified=False, changed=changed, stage=stage, problem=reason(exc),
+                    codes=re.findall(r"\b(?:sub)?code=\d+", str(exc)))
+
+
 def execute(p):
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
     if p["op"] == "inspect":
         return inspect(client_for(p), p)
+    if p["op"] == "activate_extension":
+        return activate_extension(client_for(p), p)
     if p["op"] == "draft_reel":
         from app.jc_reel_draft import draft
         return draft(client_for(p), p)
