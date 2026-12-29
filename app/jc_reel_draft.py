@@ -87,36 +87,46 @@ def draft(c, p):
             data = dict(name=name, status="PAUSED", billing_event="IMPRESSIONS",
                         optimization_goal="MESSAGING_PURCHASE_CONVERSION", destination_type="MESSENGER",
                         targeting=seed["targeting"], promoted_object={"page_id": post.page_id, "smart_pse_enabled": False})
-            if seed.get("attribution_spec"):
-                data["attribution_spec"] = seed["attribution_spec"]
+            # This Messenger purchase goal rejects legacy seven-day click windows.
+            data["attribution_spec"] = [{"event_type": "CLICK_THROUGH", "window_days": 1}]
             groups.append((slot, c._apply_regional_regulation_requirements(data)))
         stage = "duplicates"
         matches = duplicates(c, p["reel"], post.object_story_id)
         if matches:
             return {"blocked": stage, "matches": matches}
         stage = "campaign"
-        campaign = made["campaign"] = c.create_campaign(plan)
+        partial = p.get("partial")
+        require(("resume" in p) == bool(partial), "resume")
+        campaign = made["campaign"] = partial["campaign"] if partial else c.create_campaign(plan)
         stage = "verify_campaign"
         saved = read_node(c, campaign, "account_id,status,daily_budget,objective,name")
         require(str(saved["account_id"]) == c.settings.meta_ad_account_id and saved["status"] == "PAUSED"
-                and int(saved["daily_budget"]) == p["budget"] and saved["objective"] == plan.objective, stage)
+                and int(saved["daily_budget"]) == p["budget"] and saved["objective"] == plan.objective
+                and saved["name"] == plan.campaign_name, stage)
+        if partial:
+            stage = "verify_empty"
+            children = c._request("GET", f"/{campaign}/adsets", params={"fields": "id", "limit": 1})
+            require(children["data"] == [] and not children.get("paging", {}).get("next"), stage)
         stage = "creative"
-        creative = c.create_ad_creative(plan, groups[0][0], post, destination_type_override="MESSENGER")
+        creative = (partial["creative"] if partial else
+                    c.create_ad_creative(plan, groups[0][0], post, destination_type_override="MESSENGER"))
         made["creatives"].append(creative)
         stage = "verify_creative"
         cr = read_node(c, creative, "object_story_id,effective_object_story_id")
         stories = {cr.get(k) for k in ("object_story_id", "effective_object_story_id") if cr.get(k)}
         require(stories == {post.object_story_id}, stage)
+        windows = []
         for slot, data in groups:
             stage = "adset"
             # One create only. Never retry with a different destination.
             group = c._request("POST", f"/{c.ad_account_id}/adsets", data=dict(data, campaign_id=campaign))["id"]
             made["adsets"].append(group)
             stage = "verify_adset"
-            row = read_node(c, group, "campaign_id,status,destination_type,optimization_goal,promoted_object")
+            row = read_node(c, group, "campaign_id,status,destination_type,optimization_goal,promoted_object,attribution_spec")
             require(row["campaign_id"] == campaign and row["status"] == "PAUSED"
                     and row["destination_type"] == "MESSENGER" and row["promoted_object"]["page_id"] == post.page_id
                     and row["optimization_goal"] == data["optimization_goal"], stage)
+            windows.append(row.get("attribution_spec"))
             stage = "ad"
             ad = c.create_ad(plan, slot, group, creative, destination_type_override="MESSENGER")
             made["ads"].append(ad)
@@ -126,7 +136,8 @@ def draft(c, p):
                     and row["creative"]["id"] == creative and row["name"] == ad_name, stage)
         return dict(verified=True, created=made, status="PAUSED", name=saved["name"], budget=int(saved["daily_budget"]),
                     story=post.object_story_id, ad_name=ad_name, audiences=[slot.label for slot, _ in groups],
-                    destination="MESSENGER", template=plan.message_template_name)
+                    destination="MESSENGER", template=plan.message_template_name,
+                    requested_click_days=1, attribution_readback=windows)
     except Exception as exc:
         # No blind retries or destructive actions on ambiguous Graph writes.
         # Return the IDs of only this attempt for inspection and cleanup.

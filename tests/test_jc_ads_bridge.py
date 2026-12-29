@@ -100,3 +100,14 @@ def test_new_draft_only_writes_paused_children_and_exact_story(monkeypatch):
     assert "object_story_spec" not in writes[1][2]
     assert writes[2][2]["destination_type"] == "MESSENGER"
     assert writes[2][2]["campaign_id"] == "80001" and writes[3][2]["adset_id"] == "80003"
+    assert writes[2][2]["attribution_spec"] == [{"event_type": "CLICK_THROUGH", "window_days": 1}]
+    resume = dict(p, resume="a"*32, partial={"campaign": "80001", "creative": "80002"})
+    items["/80001/adsets"] = {"data": [{"id": "80003"}]}
+    assert draft(client, resume)["stage"] == "verify_empty"
+    assert len(writes) == 4
+    items["/80001/adsets"] = {"data": []}
+    assert draft(client, dict(resume, budget=500000))["stage"] == "verify_campaign"
+    assert len(writes) == 4
+    assert draft(client, resume)["verified"]
+    assert [w[1] for w in writes[4:]] == ["/act_10000/adsets", "/act_10000/ads"]
+    assert writes[4][2]["campaign_id"] == "80001" and writes[5][2]["creative"]["creative_id"] == "80002"
