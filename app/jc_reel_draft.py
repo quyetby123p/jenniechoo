@@ -80,6 +80,102 @@ def checked_story(c, creative, post):
     return cr.get("call_to_action_type")
 
 
+def configure_groups(c, seeds, plan, post, ad_name):
+    c.settings.meta_pixel_id = ""
+    c.settings.meta_thailand_beneficiary_id = os.getenv("META_THAILAND_UNIVERSAL_BENEFICIARY_ID", "")
+    c.settings.meta_thailand_payer_id = os.getenv("META_THAILAND_UNIVERSAL_PAYER_ID", "")
+    c.settings.meta_instagram_user_id = os.getenv("META_INSTAGRAM_USER_ID", "")
+    groups = []
+    for seed in seeds:
+        label = seed["name"].rsplit("|", 1)[-1].rsplit(" - ", 1)[-1].strip()
+        name = plan.campaign_name + " - " + label
+        slot = AudienceSlot(seed["id"], label, "", "", name, ad_name)
+        data = dict(name=name, status="PAUSED", billing_event="IMPRESSIONS",
+                    optimization_goal="MESSAGING_PURCHASE_CONVERSION", destination_type="MESSENGER",
+                    targeting=seed["targeting"], promoted_object={"page_id": post.page_id, "smart_pse_enabled": False})
+        # This Messenger purchase goal rejects legacy seven-day click windows.
+        data["attribution_spec"] = [{"event_type": "CLICK_THROUGH", "window_days": 1}]
+        groups.append((slot, c._apply_regional_regulation_requirements(data)))
+    return groups
+
+
+def require_children(c, parent, edge, expected):
+    page = c._request("GET", f"/{parent}/{edge}", params={"fields": "id", "limit": len(expected)+1})
+    require(not page.get("paging", {}).get("next") and len(page["data"]) == len(expected)
+            and {row["id"] for row in page["data"]} == set(expected), "children")
+
+
+def verify_anchor(c, p, plan, data):
+    base = p["anchor"]
+    campaign = read_node(c, base["campaign"], "account_id,status,daily_budget,objective,name")
+    require(campaign["account_id"] == c.settings.meta_ad_account_id and campaign["status"] == "PAUSED"
+            and campaign["name"] == base["name"] == plan.campaign_name
+            and int(campaign["daily_budget"]) == p["budget"] and campaign["objective"] == plan.objective, "budget")
+    old = verified_group(c, base["adset"], base["campaign"], data)
+    require(old.get("attribution_spec") == data["attribution_spec"], "attribution")
+    prior = read_node(c, base["ad"], "adset_id,status,name,creative{id}")
+    require(prior["status"] == "PAUSED" and prior["adset_id"] == base["adset"] and
+            prior["creative"]["id"] == base["creative"] and prior["name"] == base["ad_name"], "old_ad")
+    return campaign
+
+
+def extend(c, p):
+    """Add one paused group and ad to a verified draft. Reuse its exact creative."""
+    made = {"adsets": [], "ads": [], "creatives": []}
+    stage = "identity"
+    try:
+        require(len(p["sources"]) == 1 and check_identity(c)["account"]["account_status"] == 1, stage)
+        base = p["anchor"]
+        post = original(c, p["reel"])
+        plan, name = prepare(p, post)
+        require(name == base["ad_name"] and p["label"] != base["previous_label"], stage)
+        stage = "source"
+        seed = select_audience(c, p["sources"][0])
+        (slot, data), = configure_groups(c, [seed], plan, post, name)
+        require(slot.label == p["label"] and seed["id"] != base["adset"], stage)
+        stage = "check_reel"
+        matches = duplicates(c, p["reel"], p["story"])
+        require(len(matches) == 1 and matches[0]["id"] == base["ad"] and
+                matches[0]["effective_status"] == "PAUSED" and matches[0]["campaign_id"] == base["campaign"]
+                and matches[0]["adset_id"] == base["adset"], stage)
+        require(checked_story(c, base["creative"], post) == "MESSAGE_PAGE", stage)
+        require(read_node(c, base["creative"], "page_welcome_message").get("page_welcome_message"), stage)
+        stage = "check_draft"
+        before = verify_anchor(c, p, plan, data)
+        original_group = read_node(c, base["adset"], "name,targeting")
+        require(original_group["name"] == plan.campaign_name + " - " + base["previous_label"]
+                and original_group["targeting"] != seed["targeting"], "same_audience")
+        require_children(c, base["campaign"], "adsets", [base["adset"]])
+        require_children(c, base["campaign"], "ads", [base["ad"]])
+        stage = "add_group"
+        group = c._request("POST", f"/{c.ad_account_id}/adsets", data=dict(data, campaign_id=base["campaign"]))["id"]
+        require(group not in (base["adset"], seed["id"]), stage)
+        made["adsets"].append(group)
+        stage = "verify_group"
+        new_group = verified_group(c, group, base["campaign"], data)
+        require(new_group.get("attribution_spec") == data["attribution_spec"], stage)
+        require_children(c, group, "ads", [])
+        stage = "add_ad"
+        ad = c.create_ad(plan, slot, group, base["creative"], destination_type_override="MESSENGER")
+        require(ad != base["ad"], stage)
+        made["ads"].append(ad)
+        stage = "verify_ad"
+        row = read_node(c, ad, "status,name,adset_id,creative{id}")
+        require(row["status"] == "PAUSED" and row["adset_id"] == group and row["name"] == name
+                and row["creative"]["id"] == base["creative"], stage)
+        stage = "verify_unchanged"
+        require(verify_anchor(c, p, plan, data) == before, stage)
+        require(read_node(c, base["adset"], "name,targeting") == original_group, stage)
+        return dict(verified=True, status="PAUSED", created=made, reused_creative=base["creative"],
+                    campaign=base["campaign"], name=before["name"], budget=int(before["daily_budget"]),
+                    previous_adset=base["adset"], previous_ad=base["ad"], original_unchanged=True,
+                    ad_name=name, audience=slot.label, story=p["story"], destination=new_group["destination_type"],
+                    optimization=new_group["optimization_goal"], attribution=new_group["attribution_spec"])
+    except Exception as exc:
+        return dict(verified=False, created=made, stage=stage, problem=reason(exc),
+                    codes=re.findall(r"\b(?:sub)?code=\d+", str(exc)))
+
+
 def draft(c, p):
     made = {"adsets": [], "ads": [], "creatives": []}
     stage = "profile"
@@ -90,21 +186,7 @@ def draft(c, p):
         plan, ad_name = prepare(p, post)
         stage = "audience"
         seeds = [select_audience(c, source) for source in p["sources"]]
-        c.settings.meta_pixel_id = ""
-        c.settings.meta_thailand_beneficiary_id = os.getenv("META_THAILAND_UNIVERSAL_BENEFICIARY_ID", "")
-        c.settings.meta_thailand_payer_id = os.getenv("META_THAILAND_UNIVERSAL_PAYER_ID", "")
-        c.settings.meta_instagram_user_id = os.getenv("META_INSTAGRAM_USER_ID", "")
-        groups = []
-        for seed in seeds:
-            label = seed["name"].rsplit("|", 1)[-1].rsplit(" - ", 1)[-1].strip()
-            name = plan.campaign_name + " - " + label
-            slot = AudienceSlot(seed["id"], label, "", "", name, ad_name)
-            data = dict(name=name, status="PAUSED", billing_event="IMPRESSIONS",
-                        optimization_goal="MESSAGING_PURCHASE_CONVERSION", destination_type="MESSENGER",
-                        targeting=seed["targeting"], promoted_object={"page_id": post.page_id, "smart_pse_enabled": False})
-            # This Messenger purchase goal rejects legacy seven-day click windows.
-            data["attribution_spec"] = [{"event_type": "CLICK_THROUGH", "window_days": 1}]
-            groups.append((slot, c._apply_regional_regulation_requirements(data)))
+        groups = configure_groups(c, seeds, plan, post, ad_name)
         stage = "duplicates"
         matches = duplicates(c, p["reel"], post.object_story_id)
         if matches:

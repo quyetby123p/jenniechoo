@@ -137,3 +137,63 @@ def test_creative_summary_does_not_return_messages_or_links():
     c.settings.meta_ad_account_id = "54321"
     with pytest.raises(ValueError):
         bridge.creative_summary(c,"22222")
+
+
+def test_extend_verifies_before_writing_and_reuses_original_creative(monkeypatch):
+    from app.jc_reel_draft import extend, prepare
+    for key, val in dict(META_AD_ACCOUNT_ID="10000", META_PAGE_ID="20000", META_ACCESS_TOKEN="fake",
+                         META_API_VERSION="v22.0").items():
+        monkeypatch.setenv(key, val)
+    p = dict(op="extend_reel", days=5, status="PAUSED", destination="MESSENGER", account="10000",
+             page="20000", reel="345678", story="20000_567891", sources=["30555"], label="Sample",
+             budget=123000, sku="JCV001", media_owner="Test", template="Chào JC")
+    c = bridge.client_for(p)
+    post = SimpleNamespace(object_story_id=p["story"], video_id=p["reel"], page_id=p["page"],
+                           message_text="#JCV001 #Daily")
+    c.resolve_post = Mock(return_value=post)
+    plan, ad_name = prepare(p, post)
+    p["anchor"] = dict(campaign="40001",adset="40002",ad="40003",creative="40004",
+                       name=plan.campaign_name,ad_name=ad_name,previous_label="Old")
+    group = dict(account_id="10000", campaign_id="40001", status="PAUSED",
+                 destination_type="MESSENGER", optimization_goal="MESSAGING_PURCHASE_CONVERSION",
+                 attribution_spec=[{"event_type":"CLICK_THROUGH","window_days":1}],
+                 promoted_object={"page_id":"20000"}, targeting={"geo_locations":{"countries":["TH"]}})
+    items = {"/act_10000": dict(id="act_10000", currency="VND", account_status=1),
+             "/20000":dict(id="20000"), "/30555":dict(group,id="30555",name="Demo - Sample",campaign_id="49999"),
+             "/40001":dict(id="40001",account_id="10000",status="PAUSED",daily_budget="123000",
+                           objective=plan.objective,name=plan.campaign_name),
+             "/40002":dict(group,id="40002",name=plan.campaign_name+" - Old",targeting={"age_min":23}),
+             "/40003":dict(id="40003",status="PAUSED",adset_id="40002",creative={"id":"40004"},name=ad_name),
+             "/40004":dict(id="40004",effective_object_story_id=p["story"],video_id=p["reel"],
+                           page_welcome_message="test",call_to_action_type="MESSAGE_PAGE"),
+             "/40001/adsets":{"data":[{"id":"40002"}]}, "/40001/ads":{"data":[{"id":"40003"}]},
+             "/50001/ads":{"data":[]}}
+    items["/act_10000/ads"] = dict(data=[dict(id="40003", campaign_id="40001", adset_id="40002",
+                                             effective_status="PAUSED", creative=items["/40004"])])
+    writes = []
+    def request(method,path,**kwargs):
+        if method == "GET":
+            return items[path]
+        writes.append((method,path,kwargs["data"]))
+        node = str(50000+len(writes))
+        items["/"+node] = dict(kwargs["data"], id=node)
+        if path.endswith("/ads"):
+            items["/"+node]["creative"]={"id":kwargs["data"]["creative"]["creative_id"]}
+        return {"id":node}
+    c._request = request
+    with patch.object(bridge,"client_for",return_value=c):
+        for obj, change in [("/40001",dict(status="ACTIVE")),("/40001",dict(daily_budget="125000")),
+                            ("/40002",dict(status="ACTIVE")),("/40003",dict(status="ACTIVE")),
+                            ("/40004",dict(video_id="123456")),("/30555",dict(name="Other")),
+                            ("/30555",dict(targeting=items["/40002"]["targeting"])),
+                            ("/40001/adsets",dict(data=[{"id":"40002"},{"id":"45000"}]))]:
+            with patch.dict(items[obj],change):
+                assert not bridge.execute(p)["verified"]
+                assert not writes
+        successful = bridge.execute(p)
+    assert successful["verified"] and successful["original_unchanged"]
+    assert successful["created"] == {"adsets":["50001"],"ads":["50002"],"creatives":[]}
+    assert [entry[:2] for entry in writes] == [("POST","/act_10000/adsets"),("POST","/act_10000/ads")]
+    assert all(entry[2]["status"]=="PAUSED" and "daily_budget" not in entry[2] for entry in writes)
+    assert writes[0][2]["campaign_id"] == "40001"
+    assert writes[1][2]["creative"] == {"creative_id":"40004"} and writes[1][2]["adset_id"]=="50001"

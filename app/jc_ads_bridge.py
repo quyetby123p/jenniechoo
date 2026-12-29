@@ -203,6 +203,9 @@ def execute(p):
     if p["op"] == "draft_reel":
         from app.jc_reel_draft import draft
         return draft(client_for(p), p)
+    if p["op"] == "extend_reel":
+        from app.jc_reel_draft import extend
+        return extend(client_for(p), p)
     raise ValueError("Unsupported operation")
 
 
