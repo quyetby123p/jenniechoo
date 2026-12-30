@@ -2059,6 +2059,51 @@ class PancakeToThaiDuongSyncService:
                 f"Cập nhật Sale xác nhận lỗi cho đơn {order_code or order_id}: {exc}"
             )
 
+    def _is_storefront_sale(self, order: dict[str, Any], rule: dict[str, Any]) -> bool:
+        # POS can retain the Dropo source when a seller creates an order by hand.
+        # The creator is distinct from the seller assigned after checkout.
+        prefix = str(rule.get("manual_prefix") or "").strip()
+        codes = self._extract_values(order, ["id", "custom_id", "display_id", "order_code", "code"])
+        if prefix and any(re.fullmatch(rf"{re.escape(prefix)}\d+", str(code).strip(), re.I) for code in codes):
+            return False
+        creator = order.get("creator")
+        name = creator.get("name") if isinstance(creator, dict) else creator
+        if str(name or "").strip().casefold() not in {"", "api"}:
+            return False
+
+        # An explicit POS source ID takes precedence over stale labels and notes.
+        ids: set[str] = set()
+        labels = self._extract_values(order, ["order_sources_name"])
+        for source in self._extract_values(order, ["order_sources"]):
+            if isinstance(source, dict):
+                labels.append(source.get("name"))
+                source = source.get("id")
+            value = str(source or "").strip()
+            if re.fullmatch(r"-?\d+", value):
+                ids.add(value)
+            elif value:
+                labels.append(value)
+        if ids:
+            return str(rule.get("source_id") or "").strip() in ids
+
+        names = {label.casefold() for label in self._as_list(rule.get("source_names"))}
+        pos_names = {str(label).strip().casefold() for label in labels if str(label or "").strip()}
+        if pos_names:
+            return bool(pos_names & names)
+        paths = ["order_source", "orderSource", "ads_source", "adsSource", "source_name", "sourceName", "source"]
+        if any(str(value or "").strip().casefold() in names for value in self._extract_values(order, paths)):
+            return True
+
+        # The checkout bridge writes a structured source segment on older orders.
+        host = str(rule.get("host") or "").strip()
+        if not host:
+            return False
+        url = rf"https?://{re.escape(host)}(?=[/?#\s|]|$)"
+        return any(
+            re.match(url, str(value).strip(), re.I)
+            for value in self._extract_values(order, ["landing_url", "source_url"])
+        ) or bool(re.search(rf"(?:^|\|)\s*Nguồn:\s*{url}", str(order.get("note") or ""), re.I))
+
     def _resolve_sale_behavior(self, order: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
         td_cfg = cfg.get("thai_duong", {}) if isinstance(cfg.get("thai_duong"), dict) else {}
         sale_cfg = td_cfg.get("sale_status_sync", {})
@@ -2070,14 +2115,30 @@ class PancakeToThaiDuongSyncService:
 
         pancake_cfg = cfg.get("pancake", {}) if isinstance(cfg.get("pancake"), dict) else {}
         dropo_cfg = pancake_cfg.get("dropo_landing_rule", {})
-        if not isinstance(dropo_cfg, dict) or not bool(dropo_cfg.get("enabled", True)):
+        if not isinstance(dropo_cfg, dict):
+            dropo_cfg = {"enabled": False}
+        rules = dropo_cfg.get("sale_sources_by_shop", {})
+        rule = rules.get(str(self.settings.pancake_shop_id)) if isinstance(rules, dict) else None
+        is_web = bool(dropo_cfg.get("enabled", True)) and (
+            self._is_storefront_sale(order, rule)
+            if isinstance(rule, dict)
+            else self._matches_dropo_markers(order, dropo_cfg)
+        )
+        if not is_web:
             return {
                 "is_dropo_landing": False,
                 "order_status_value": default_status,
                 "need_sale_value": default_need_sale,
                 "config_fee_value": default_config_fee,
             }
+        return {
+            "is_dropo_landing": True,
+            "order_status_value": str(dropo_cfg.get("order_status_value", "DRAFT")).strip() or "DRAFT",
+            "need_sale_value": bool(dropo_cfg.get("need_sale_value", True)),
+            "config_fee_value": int(dropo_cfg.get("config_fee_value", 1) or 1),
+        }
 
+    def _matches_dropo_markers(self, order: dict[str, Any], dropo_cfg: dict[str, Any]) -> bool:
         note_paths = self._as_list(dropo_cfg.get("note_paths")) or [
             "note",
             "note_internal",
@@ -2116,19 +2177,7 @@ class PancakeToThaiDuongSyncService:
             for value in self._extract_values(order, [*note_paths, *source_paths])
             if str(value).strip()
         )
-        if not any(marker in note_text for marker in markers):
-            return {
-                "is_dropo_landing": False,
-                "order_status_value": default_status,
-                "need_sale_value": default_need_sale,
-                "config_fee_value": default_config_fee,
-            }
-        return {
-            "is_dropo_landing": True,
-            "order_status_value": str(dropo_cfg.get("order_status_value", "DRAFT")).strip() or "DRAFT",
-            "need_sale_value": bool(dropo_cfg.get("need_sale_value", True)),
-            "config_fee_value": int(dropo_cfg.get("config_fee_value", 1) or 1),
-        }
+        return any(marker in note_text for marker in markers)
 
     def _resolve_sale_status_sync_cfg(self, cfg: dict[str, Any]) -> dict[str, Any]:
         td_cfg = cfg.get("thai_duong", {}) if isinstance(cfg.get("thai_duong"), dict) else {}
@@ -3028,10 +3077,14 @@ class PancakeToThaiDuongSyncService:
         total_amount: float,
         cod_amount: float | None,
     ) -> bool:
-        sale_behavior = self._resolve_sale_behavior(order, cfg)
-        is_web_source = bool(sale_behavior.get("is_dropo_landing"))
-
         pancake_cfg = cfg.get("pancake", {}) if isinstance(cfg.get("pancake"), dict) else {}
+        # Sale routing must not recalculate COD or deposits on existing orders.
+        dropo_cfg = pancake_cfg.get("dropo_landing_rule", {})
+        is_web_source = (
+            isinstance(dropo_cfg, dict)
+            and bool(dropo_cfg.get("enabled", True))
+            and self._matches_dropo_markers(order, dropo_cfg)
+        )
         paid_status_values = self._to_keyword_set(pancake_cfg.get("paid_status_values")) or {
             "paid",
             "completed",

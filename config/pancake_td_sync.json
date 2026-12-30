@@ -104,6 +104,14 @@
     },
     "dropo_landing_rule": {
       "enabled": true,
+      "sale_sources_by_shop": {
+        "407330767": {
+          "manual_prefix": "JCT",
+          "source_id": "1022160",
+          "source_names": ["Dropo", "Dropo landing", "Website", "Web"],
+          "host": "th.jcdejc.com"
+        }
+      },
       "note_paths": ["note", "note_internal", "internal_note", "noteInternal"],
       "source_paths": [
         "ads_source",
