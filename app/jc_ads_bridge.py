@@ -306,10 +306,112 @@ def inspect(c, p):
     return result
 
 
+def web_seal(p):
+    return hashlib.sha256(json.dumps(p, sort_keys=True, ensure_ascii=False,
+                                    separators=(",", ":")).encode()).hexdigest()
+
+
+def web_sample(c, p):
+    from app.jc_reel_draft import require, read_node
+    a = c.settings.meta_ad_account_id
+    page = c.settings.meta_page_id
+    require(check_identity(c)["account"]["account_status"] == 1, "account")
+    ad = read_node(c, p["reference"], "account_id,adset_id,campaign_id,status,name,creative{id}")
+    require(ad["account_id"] == a and ad["campaign_id"] == p["campaign"]
+            and ad["adset_id"] == p["group"] and "|SKU:" + p["sku"] + "|" in ad["name"], "reference")
+    group = read_node(c, p["group"], "account_id,campaign_id,optimization_goal,destination_type,"
+                      "promoted_object,attribution_spec,targeting")
+    pixel = os.environ["META_PIXEL_ID"].strip()
+    require(group["account_id"] == a and group["campaign_id"] == p["campaign"] and
+            group["optimization_goal"] == "OFFSITE_CONVERSIONS" and
+            group["destination_type"] in ("WEBSITE", "UNDEFINED") and
+            group["promoted_object"]["custom_event_type"] == "PURCHASE" and
+            group["promoted_object"]["pixel_id"] == pixel, "pixel")
+    cr = read_node(c, ad["creative"]["id"], "account_id,body,title,video_id,object_story_spec,"
+                   "asset_feed_spec,effective_object_story_id")
+    spec = cr.get("object_story_spec") or {}
+    story = cr.get("effective_object_story_id") or ""
+    require(cr["account_id"] == a and (spec.get("page_id") == page or story.startswith(page + "_")), "page")
+    v = spec.get("video_data") or {}
+    bodies = [v.get("message"), cr.get("body")]
+    bodies += [t.get("text") for t in (cr.get("asset_feed_spec") or {}).get("bodies", [])]
+    meta = dict(original=ad["id"], name=ad["name"], creative=cr["id"],
+                video=v.get("video_id") or cr.get("video_id"), bodies=list(dict.fromkeys(x for x in bodies if x)),
+                title=v.get("title") or cr.get("title"), cta=v.get("call_to_action"),
+                audience=audience_summary(group["targeting"]), windows=group["attribution_spec"])
+    return meta, group
+
+
+def web_media(p):
+    from app.telegram_bot import TelegramAdsBot
+    reader = object.__new__(TelegramAdsBot)
+    reader.settings = SimpleNamespace(web_media_max_bytes=p["size"])
+    data, kind, _ = reader._download_web_media_url("https://drive.google.com/file/d/" + p["file"] + "/view")
+    if kind != "video" or len(data) != p["size"] or data[4:8] != b"ftyp":
+        raise ValueError("source")
+    return data
+
+
+def web_breakdown(c, days):
+    date = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date()
+    groups = {g["id"] for g in list_edge(c, "adsets", "id,promoted_object,optimization_goal,destination_type")
+              if g.get("destination_type") in ("WEBSITE", "UNDEFINED")
+              and g.get("optimization_goal") in ("OFFSITE_CONVERSIONS", "VALUE")
+              and (g.get("promoted_object") or {}).get("pixel_id") == os.environ["META_PIXEL_ID"].strip()
+              and g["promoted_object"].get("custom_event_type") == "PURCHASE"}
+    hist = []
+    for end in (date - timedelta(days=1), date - timedelta(days=days + 1)):
+        period = {"since": str(end - timedelta(days=days-1)), "until": str(end)}
+        sample = dict(period=period)
+        hist.append(sample)
+        for dim in ("age", "publisher_platform,platform_position", ""):
+            parts = dim.split(",") if dim else []
+            label = "placement" if len(parts) == 2 else dim or "base"
+            opts = {"breakdowns": dim} if dim else {}
+            lines = []
+            try:
+                for row in list_edge(c, "insights", "adset_id,spend,actions", level="adset",
+                                     time_range=json.dumps(period), use_unified_attribution_setting="true", **opts):
+                    gid = row["adset_id"]
+                    if gid not in groups:
+                        continue
+                    if row["date_start"] != period["since"] or row["date_stop"] != period["until"]:
+                        raise ValueError("period")
+                    act = {v["action_type"]: v["value"] for v in row.get("actions", [])}
+                    lines.append([gid, *(row.get(k) for k in parts), row["spend"],
+                                  act.get("offsite_conversion.fb_pixel_add_to_cart"),
+                                  act.get("offsite_conversion.fb_pixel_purchase")])
+                sample[label] = lines
+            except Exception as exc:
+                sample[label + "_error"] = reason(exc)
+    return hist
+
+
+def web_reference(c, p):
+    result = {}
+    try:
+        result["ad"] = web_sample(c, p)[0]
+    except Exception as exc:
+        result["ad_error"] = reason(exc)
+    try:
+        result["media"] = hashlib.sha256(web_media(p)).hexdigest()
+    except Exception as exc:
+        result["media_error"] = reason(exc)
+    try:
+        result["periods"] = web_breakdown(c, p["days"])
+    except Exception as exc:
+        result["period_error"] = reason(exc)
+    return result
+
+
 def execute(p):
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
+    if p["op"] == "inspect" and p.get("view") == "web_reference":
+        if web_seal(p) != "606e3ab25329b9f2d7e06faad81121b5ec43383bc2eb6d5a3bc28b60113bde8a" or p["expires"] < time.time():
+            raise ValueError("scope")
+        return web_reference(client_for(p), p)
     if p["op"] == "inspect":
         if p.get("view") == "daily_ad":
             from app.jc_performance import monitor
