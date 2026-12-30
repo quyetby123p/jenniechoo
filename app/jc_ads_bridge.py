@@ -306,59 +306,10 @@ def inspect(c, p):
     return result
 
 
-def review_web_receipt(c, p):
-    """Bounded readback only. Never retry creation if API limits interrupt verification."""
-    from app.jc_reel_draft import read_node, require
-    result = {}
-    account = c.settings.meta_ad_account_id
-    def fetch(node, fields):
-        for delay in (0, 40, 75, 120, 160, 200):
-            if delay:
-                time.sleep(delay)
-            try:
-                row = read_node(c, node, "account_id," + fields)
-                require(row["account_id"] == account, "account")
-                return row
-            except MetaApiError as exc:
-                if not any(k in str(exc) for k in ("code=17,", "2446079", "code=4,", "code=80004", "(429)")):
-                    raise
-        raise TimeoutError("rate")
-    try:
-        ad = result["ad"] = fetch(p["ad"], "campaign_id,adset_id,status,name,creative{id}")
-        require(ad["campaign_id"] == p["campaign"] and ad["adset_id"] == p["group"]
-                and ad["creative"]["id"] == p["creative"], "parent")
-        camp = result["campaign"] = fetch(p["campaign"], "objective,status,daily_budget,name")
-        group = fetch(p["group"], "status,campaign_id,name,optimization_goal,destination_type,"
-                      "promoted_object,targeting,attribution_spec")
-        group["targeting"] = audience_summary(group["targeting"])
-        result["group"] = group
-        require(group["campaign_id"] == p["campaign"] and group["promoted_object"]["pixel_id"]
-                == os.environ["META_PIXEL_ID"].strip(), "pixel")
-        cr = fetch(p["creative"], "object_story_spec,body,title,video_id")
-        spec = cr["object_story_spec"]
-        v = spec["video_data"]
-        require(spec["page_id"] == p["page"] and v["video_id"] == p["video"], "media")
-        result["creative"] = dict(id=cr["id"], page=spec["page_id"], video=v["video_id"],
-              caption=v.get("message") or cr.get("body"), title=v.get("title") or cr.get("title"),
-              cta=v["call_to_action"]["type"], link=v["call_to_action"]["value"]["link"])
-        result["all_paused"] = all(row["status"] == "PAUSED" for row in (camp, group, ad))
-        result["previous"] = fetch(p["previous"], "status,daily_budget,name")
-        result["original"] = fetch(p["original"], "status,campaign_id,creative{id}")
-    except Exception as exc:
-        result["error"] = reason(exc)
-    return result
-
-
 def execute(p):
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
-    if p["op"] == "inspect" and p.get("view") == "verify_web":
-        seal = hashlib.sha256(json.dumps(p, sort_keys=True, ensure_ascii=False,
-                                         separators=(",", ":")).encode()).hexdigest()
-        if seal != "40a5354392714e9ab4eb7c865f33eaf4d6f6266a6bcd64b9aedd39ee156675a1" or p["expires"] < time.time():
-            raise ValueError("scope")
-        return review_web_receipt(client_for(p), p)
     if p["op"] == "inspect":
         if p.get("view") == "daily_ad":
             from app.jc_performance import monitor
