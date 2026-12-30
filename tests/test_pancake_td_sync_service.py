@@ -1188,6 +1188,59 @@ def test_strict_thai_sku_catalog_rejects_remote_catalog_without_canonical_varian
         )
 
 
+@pytest.mark.parametrize(
+    ("source", "needs_sale"),
+    [
+        (
+            {"id": "JCT101", "creator": {"name": "Staff"}, "order_sources": "1022160", "order_sources_name": "Dropo"},
+            False,
+        ),
+        ({"id": "JCT102", "creator": None, "order_sources_name": "Dropo"}, False),
+        ({"id": "103", "custom_id": "JCT103", "ads_source": "Dropo"}, False),
+        ({"id": "104", "creator": {"name": "Staff"}, "order_sources": 1022160}, False),
+        ({"id": "105", "creator": None, "note": "Khách hỏi giá web và Dropo"}, False),
+        ({"id": "106", "creator": None, "note": "Nguồn: https://th.jcdejc.com.example.org/"}, False),
+        ({"id": "107", "creator": None, "order_sources": "-1", "ads_source": "Dropo"}, False),
+        ({"id": "POS108", "order_sources_name": "Facebook", "ads_source": "Website"}, False),
+        ({"id": "POS109", "creator": "Staff", "order_sources_name": "Dropo"}, False),
+        ({"id": "POS110"}, False),
+        ({"id": "JC240501-120002", "creator": None, "order_sources": [{"id": "1022160"}]}, True),
+        ({"id": "108", "creator": None, "order_sources": [1022160], "assigning_seller": {"name": "Staff"}}, True),
+        ({"id": "JC240501-120000", "creator": {"name": "API"}, "order_sources_name": "Dropo"}, True),
+        ({"id": "JC240501-120001", "creator": None, "note": "Item | Nguồn: https://th.jcdejc.com/?utm_source=ig"}, True),
+    ],
+)
+def test_jc_sale_routing_on_create_and_status_update(tmp_path: Path, source: dict, needs_sale: bool) -> None:
+    settings = _dummy_settings(tmp_path, pancake_shop_id=407330767)
+    _write_basic_sync_config(settings)
+    cfg = load_json(settings.pancake_td_sync_config_path)
+    live_cfg = load_json(Path(__file__).resolve().parents[1] / "config/pancake_td_sync.json")
+    cfg["pancake"]["dropo_landing_rule"] = live_cfg["pancake"]["dropo_landing_rule"]
+    dump_json(settings.pancake_td_sync_config_path, cfg)
+    order = {
+        "id": source["id"],
+        "inserted_at_timestamp": 1_714_000_004,
+        "payment_method": "cod",
+        "total_price": 250000,
+        "items": [{"quantity": 1, "variation_info": {"sku": "SP-01", "color": "kem", "retail_price": 250000}}],
+    }
+    pancake = FakePancakeClient([order], details={source["id"]: source})
+    td = FakeThaiDuongClient(product_rows=[{"id": 1, "sku": "SP01", "color": "trắng"}])
+    service = PancakeToThaiDuongSyncService(settings, logging.getLogger("test"), pancake, td)
+
+    report = service.sync_once()
+
+    assert report["created"] == report["sale_status_synced"] == 1
+    for payload in (td.create_calls[0], td.status_update_calls[0]["payload"]):
+        assert payload["isNeedSale"] is needs_sale
+        assert payload["orderStatus"] == ("DRAFT" if needs_sale else "SALE_CONFIRM")
+        assert payload["configFee"] == int(needs_sale)
+    assert td.create_calls[0].get("orderConfirmStatus") == ("DRAFT" if needs_sale else None)
+    assert td.create_calls[0]["cod"] == 2500
+    assert service.sync_once()["created"] == 0
+    assert len(td.status_update_calls) == 1
+
+
 def test_sync_dropon_landing_order_keeps_draft_and_needs_sale(tmp_path: Path) -> None:
     settings = _dummy_settings(tmp_path)
     _write_basic_sync_config(settings)
