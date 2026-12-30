@@ -311,6 +311,9 @@ def execute(p):
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
     if p["op"] == "inspect":
+        if p.get("view") == "daily_ad":
+            from app.jc_performance import monitor
+            return monitor(client_for(p))
         return inspect(client_for(p), p)
     if p["op"] == "draft_reel":
         from app.jc_reel_draft import draft
