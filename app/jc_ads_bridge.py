@@ -306,263 +306,59 @@ def inspect(c, p):
     return result
 
 
-def web_seal(p):
-    return hashlib.sha256(json.dumps(p, sort_keys=True, ensure_ascii=False,
-                                    separators=(",", ":")).encode()).hexdigest()
-
-
-def web_sample(c, p):
-    from app.jc_reel_draft import require, read_node
-    a = c.settings.meta_ad_account_id
-    page = c.settings.meta_page_id
-    require(check_identity(c)["account"]["account_status"] == 1, "account")
-    ad = read_node(c, p["reference"], "account_id,adset_id,campaign_id,status,name,creative{id}")
-    require(ad["account_id"] == a and ad["campaign_id"] == p["campaign"]
-            and ad["adset_id"] == p["group"] and "|SKU:" + p["sku"] + "|" in ad["name"], "reference")
-    group = read_node(c, p["group"], "account_id,campaign_id,optimization_goal,destination_type,"
-                      "promoted_object,attribution_spec,targeting")
-    pixel = os.environ["META_PIXEL_ID"].strip()
-    require(group["account_id"] == a and group["campaign_id"] == p["campaign"] and
-            group["optimization_goal"] == "OFFSITE_CONVERSIONS" and
-            group["destination_type"] in ("WEBSITE", "UNDEFINED") and
-            group["promoted_object"]["custom_event_type"] == "PURCHASE" and
-            group["promoted_object"]["pixel_id"] == pixel, "pixel")
-    cr = read_node(c, ad["creative"]["id"], "account_id,body,title,video_id,object_story_spec,"
-                   "asset_feed_spec,effective_object_story_id")
-    spec = cr.get("object_story_spec") or {}
-    story = cr.get("effective_object_story_id") or ""
-    require(cr["account_id"] == a and (spec.get("page_id") == page or story.startswith(page + "_")), "page")
-    v = spec.get("video_data") or {}
-    bodies = [v.get("message"), cr.get("body")]
-    bodies += [t.get("text") for t in (cr.get("asset_feed_spec") or {}).get("bodies", [])]
-    meta = dict(original=ad["id"], name=ad["name"], creative=cr["id"],
-                video=v.get("video_id") or cr.get("video_id"), bodies=list(dict.fromkeys(x for x in bodies if x)),
-                title=v.get("title") or cr.get("title"), cta=v.get("call_to_action"),
-                audience=audience_summary(group["targeting"]), windows=group["attribution_spec"])
-    return meta, group
-
-
-def web_media(p):
-    from app.telegram_bot import TelegramAdsBot
-    reader = object.__new__(TelegramAdsBot)
-    reader.settings = SimpleNamespace(web_media_max_bytes=p["size"])
-    data, kind, _ = reader._download_web_media_url("https://drive.google.com/file/d/" + p["file"] + "/view")
-    if kind != "video" or len(data) != p["size"] or data[4:8] != b"ftyp":
-        raise ValueError("source")
-    return data
-
-
-def web_breakdown(c, days):
-    date = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date()
-    groups = {g["id"] for g in list_edge(c, "adsets", "id,promoted_object,optimization_goal,destination_type")
-              if g.get("destination_type") in ("WEBSITE", "UNDEFINED")
-              and g.get("optimization_goal") in ("OFFSITE_CONVERSIONS", "VALUE")
-              and (g.get("promoted_object") or {}).get("pixel_id") == os.environ["META_PIXEL_ID"].strip()
-              and g["promoted_object"].get("custom_event_type") == "PURCHASE"}
-    hist = []
-    for end in (date - timedelta(days=1), date - timedelta(days=days + 1)):
-        period = {"since": str(end - timedelta(days=days-1)), "until": str(end)}
-        sample = dict(period=period)
-        hist.append(sample)
-        for dim in ("age", "publisher_platform,platform_position", ""):
-            parts = dim.split(",") if dim else []
-            label = "placement" if len(parts) == 2 else dim or "base"
-            opts = {"breakdowns": dim} if dim else {}
-            lines = []
-            try:
-                for row in list_edge(c, "insights", "adset_id,spend,actions", level="adset",
-                                     time_range=json.dumps(period), use_unified_attribution_setting="true", **opts):
-                    gid = row["adset_id"]
-                    if gid not in groups:
-                        continue
-                    if row["date_start"] != period["since"] or row["date_stop"] != period["until"]:
-                        raise ValueError("period")
-                    act = {v["action_type"]: v["value"] for v in row.get("actions", [])}
-                    lines.append([gid, *(row.get(k) for k in parts), row["spend"],
-                                  act.get("offsite_conversion.fb_pixel_add_to_cart"),
-                                  act.get("offsite_conversion.fb_pixel_purchase")])
-                sample[label] = lines
-            except Exception as exc:
-                sample[label + "_error"] = reason(exc)
-    return hist
-
-
-def web_reference(c, p):
-    result = {}
-    try:
-        result["ad"] = web_sample(c, p)[0]
-    except Exception as exc:
-        result["ad_error"] = reason(exc)
-    try:
-        result["media"] = hashlib.sha256(web_media(p)).hexdigest()
-    except Exception as exc:
-        result["media_error"] = reason(exc)
-    try:
-        result["periods"] = web_breakdown(c, p["days"])
-    except Exception as exc:
-        result["period_error"] = reason(exc)
-    return result
-
-
-def web_video_ready(c, video):
-    from app.jc_reel_draft import read_node
-    for i in range(45):
-        record = read_node(c, video, "status")
-        status = (record.get("status") or {}).get("video_status")
-        if status == "ready":
-            return
-        if status == "error":
-            raise ValueError("processing")
-        time.sleep(4)
-    raise TimeoutError("processing")
-
-
-def web_verify_group(c, node, campaign, target, windows):
+def review_web_receipt(c, p):
+    """Bounded readback only. Never retry creation if API limits interrupt verification."""
     from app.jc_reel_draft import read_node, require
-    group = read_node(c, node, "account_id,status,name,campaign_id,optimization_goal,"
-                     "promoted_object,destination_type,targeting,attribution_spec")
-    require(group["account_id"] == c.settings.meta_ad_account_id and group["status"] == "PAUSED"
-            and group["campaign_id"] == campaign and group["optimization_goal"] == "OFFSITE_CONVERSIONS"
-            and group["destination_type"] in ("UNDEFINED", "WEBSITE")
-            and group["promoted_object"]["pixel_id"] == c.settings.meta_pixel_id
-            and group["promoted_object"]["custom_event_type"] == "PURCHASE", "group")
-    actual = group["targeting"]
-    require(actual["geo_locations"]["countries"] == ["TH"] and
-            actual["targeting_automation"]["advantage_audience"] == 1 and
-            all(actual.get(k) == target[k] for k in ("age_min", "age_range", "genders", "age_max",
-                                                      "publisher_platforms", "facebook_positions")), "target")
-    def attribution(rows):
-        return {(r["event_type"], int(r["window_days"])) for r in rows}
-    require(attribution(group["attribution_spec"]) == attribution(windows), "windows")
-    return audience_summary(actual)
-
-
-def paused_web(c, p):
-    from app.jc_reel_draft import read_node, require, require_children
-    from app.campaign_planner import _campaign_name
-    from app.telegram_bot import TelegramAdsBot
-    created, result = {}, {"verified": False}
-    stage = "source"
+    result = {}
+    account = c.settings.meta_ad_account_id
+    def fetch(node, fields):
+        for delay in (0, 40, 75, 120, 160, 200):
+            if delay:
+                time.sleep(delay)
+            try:
+                row = read_node(c, node, "account_id," + fields)
+                require(row["account_id"] == account, "account")
+                return row
+            except MetaApiError as exc:
+                if not any(k in str(exc) for k in ("code=17,", "2446079", "code=4,", "code=80004", "(429)")):
+                    raise
+        raise TimeoutError("rate")
     try:
-        require(p["status"] == "PAUSED" and p["destination"] == "WEBSITE"
-                and p["placement"] == "facebook_feed" and type(p["budget"]) is int and p["budget"] > 0
-                and p["minimum"] <= p["low"] < p["high"] <= 65 and 18 <= p["minimum"] <= 25, stage)
-        prior, source = web_sample(c, p)
-        account, page = c.settings.meta_ad_account_id, c.settings.meta_page_id
-        require(prior["creative"] == p["control"] and prior["video"] and len(prior["bodies"]) == 1, stage)
-        old = prior["bodies"][0]
-        footer = old[old.index("— Instagram:"):]
-        require(p["caption"].endswith(footer) and "#" + p["sku"] in p["caption"]
-                and prior["title"] == p["title"] and prior["cta"]["type"] == "SHOP_NOW"
-                and p["url"].startswith(prior["cta"]["value"]["link"]), "caption")
-        stage = "identity"
-        c.settings.meta_pixel_id = os.environ["META_PIXEL_ID"].strip()
-        c.settings.meta_thailand_beneficiary_id = os.getenv("META_THAILAND_UNIVERSAL_BENEFICIARY_ID", "").strip()
-        c.settings.meta_thailand_payer_id = os.getenv("META_THAILAND_UNIVERSAL_PAYER_ID", "").strip()
-        c.settings.meta_instagram_user_id = os.getenv("META_INSTAGRAM_USER_ID", "").strip()
-        c.ensure_ads_token_can_access_page()
-        require(c.ensure_pixel_can_access()["id"] == c.settings.meta_pixel_id, stage)
-        stage = "plan"
-        t = source["targeting"]
-        require(t["geo_locations"]["countries"] == ["TH"] and t["genders"] == [2]
-                and t["targeting_automation"]["advantage_audience"] == 1
-                and not prior["audience"]["interests"], stage)
-        target = dict(geo_locations={"countries": ["TH"]}, age_min=p["minimum"], age_max=65,
-                      age_range=[p["low"], p["high"]], genders=t["genders"],
-                      targeting_automation={"advantage_audience": 1},
-                      publisher_platforms=["facebook"], facebook_positions=["feed"])
-        windows = source["attribution_spec"]
-        campaign = _campaign_name(p["sku"], {}, variant_suffix="|Web|" + p["label"] + "|Codex")
-        name = campaign.split("|" + p["sku"] + "|")[0] + "|SKU:" + p["sku"] + "|MED:Video|" + p["label"] + "|" + p["owner"]
-        slot = SimpleNamespace(label=p["label"], ad_name=name, adset_name=campaign+" - Facebook Feed")
-        overrides = dict(targeting=target, destination_type=source["destination_type"], attribution_spec=windows)
-        plan = SimpleNamespace(campaign_name=campaign, budget_daily_vnd=p["budget"], objective="OUTCOME_SALES",
-                    media_kind="video", cta_type="SHOP_NOW", destination_url=p["url"],
-                    caption=p["caption"], headline=p["title"],
-                    raw=dict(customer_lifecycle_strategy="ALL_AUDIENCES", adset_payload_overrides=overrides))
-        c._apply_regional_regulation_requirements(overrides)
-        stage = "duplicate"
-        require(not any(r.get("name") == campaign for r in list_edge(c, "campaigns", "id,name")), stage)
-        require(not any(r.get("name") == name for r in list_edge(c, "ads", "id,name")), stage)
-        require(not duplicates(c, p["reel"], ""), stage)
-        stage = "media"
-        data = web_media(p)
-        require(hashlib.sha256(data).hexdigest() == p["media"], stage)
-        reader = object.__new__(TelegramAdsBot)
-        thumb = reader._download_web_video_thumbnail("https://drive.google.com/file/d/" + p["file"] + "/view")
-        require(thumb, "image")
-        require(time.time() < p["expires"], "expired")
-        stage = "upload"
-        created["video"] = c.upload_video_asset(data, p["sku"] + "-" + p["label"] + ".mp4")
-        require(created["video"] != prior["video"], "video")
-        stage = "process"
-        web_video_ready(c, created["video"])
-        stage = "cover"
-        created["cover"] = c.upload_image_asset(thumb, "cover.jpg")
-        stage = "creative"
-        created["creative"] = c.create_web_ad_creative(plan, slot, created["video"],
-                                                       thumbnail_image_hash=created["cover"])
-        stage = "read_creative"
-        def verify_creative():
-            cr = read_node(c, created["creative"], "account_id,object_story_spec,body,title,video_id")
-            spec = cr["object_story_spec"]
-            v = spec["video_data"]
-            cta = v["call_to_action"]
-            require(cr["account_id"] == account and spec["page_id"] == page
-                    and v["video_id"] == created["video"] and cta["type"] == plan.cta_type
-                    and cta["value"]["link"] == plan.destination_url
-                    and (v.get("message") or cr.get("body")) == p["caption"]
-                    and (v.get("title") or cr.get("title")) == plan.headline, "creative")
-        verify_creative()
-        stage = "campaign"
-        require(time.time() < p["expires"], "expired")
-        created["campaign"] = c.create_campaign(plan)
-        def verify_campaign():
-            saved = read_node(c, created["campaign"], "account_id,name,status,daily_budget,objective")
-            require(saved["account_id"] == account and saved["status"] == "PAUSED"
-                    and int(saved["daily_budget"]) == p["budget"] and saved["objective"] == plan.objective
-                    and saved["name"] == campaign, "campaign")
-        verify_campaign()
-        stage = "group"
-        created["group"] = c.create_web_adset(plan, created["campaign"], slot)
-        stage = "check_group"
-        result["audience"] = web_verify_group(c, created["group"], created["campaign"], target, windows)
-        stage = "ad"
-        created["ad"] = c.create_web_ad(plan, slot, created["group"], created["creative"])
-        stage = "verify"
-        ad = read_node(c, created["ad"], "account_id,campaign_id,adset_id,status,name,creative{id}")
-        require(ad["account_id"] == account and ad["campaign_id"] == created["campaign"]
-                and ad["adset_id"] == created["group"] and ad["status"] == "PAUSED"
-                and ad["creative"]["id"] == created["creative"] and ad["name"] == name, stage)
-        require_children(c, created["campaign"], "adsets", [created["group"]])
-        require_children(c, created["group"], "ads", [created["ad"]])
-        verify_campaign()
-        verify_creative()
-        result.update(verified=True, status="PAUSED", budget=p["budget"], campaign_name=campaign,
-                      ad_name=name, link=plan.destination_url, caption=plan.caption, windows=windows)
+        ad = result["ad"] = fetch(p["ad"], "campaign_id,adset_id,status,name,creative{id}")
+        require(ad["campaign_id"] == p["campaign"] and ad["adset_id"] == p["group"]
+                and ad["creative"]["id"] == p["creative"], "parent")
+        camp = result["campaign"] = fetch(p["campaign"], "objective,status,daily_budget,name")
+        group = fetch(p["group"], "status,campaign_id,name,optimization_goal,destination_type,"
+                      "promoted_object,targeting,attribution_spec")
+        group["targeting"] = audience_summary(group["targeting"])
+        result["group"] = group
+        require(group["campaign_id"] == p["campaign"] and group["promoted_object"]["pixel_id"]
+                == os.environ["META_PIXEL_ID"].strip(), "pixel")
+        cr = fetch(p["creative"], "object_story_spec,body,title,video_id")
+        spec = cr["object_story_spec"]
+        v = spec["video_data"]
+        require(spec["page_id"] == p["page"] and v["video_id"] == p["video"], "media")
+        result["creative"] = dict(id=cr["id"], page=spec["page_id"], video=v["video_id"],
+              caption=v.get("message") or cr.get("body"), title=v.get("title") or cr.get("title"),
+              cta=v["call_to_action"]["type"], link=v["call_to_action"]["value"]["link"])
+        result["all_paused"] = all(row["status"] == "PAUSED" for row in (camp, group, ad))
+        result["previous"] = fetch(p["previous"], "status,daily_budget,name")
+        result["original"] = fetch(p["original"], "status,campaign_id,creative{id}")
     except Exception as exc:
-        result.update(stage=stage, error=reason(exc))
-        if type(exc) is ValueError and re.fullmatch("[a-z_]{2,30}", str(exc)):
-            result["check"] = str(exc)
-        if isinstance(exc, MetaApiError) and re.match(r"Meta API loi.*?\(4\d\d\):", str(exc)):
-            msg = str(exc)[:380]
-            if not re.search(r"(?i)https?://|access.token|bearer|[\w-]{40,}", msg):
-                result["problem"] = msg
-    return dict(result, created=created)
+        result["error"] = reason(exc)
+    return result
 
 
 def execute(p):
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
-    if p["op"] == "web_once":
-        if web_seal(p) != "b3f2091dfc6090d92d620c3aede14b01cd5871f74366fa759a9b68272361547a" or p["expires"] < time.time():
+    if p["op"] == "inspect" and p.get("view") == "verify_web":
+        seal = hashlib.sha256(json.dumps(p, sort_keys=True, ensure_ascii=False,
+                                         separators=(",", ":")).encode()).hexdigest()
+        if seal != "40a5354392714e9ab4eb7c865f33eaf4d6f6266a6bcd64b9aedd39ee156675a1" or p["expires"] < time.time():
             raise ValueError("scope")
-        return paused_web(client_for(p), p)
-    if p["op"] == "inspect" and p.get("view") == "web_reference":
-        if web_seal(p) != "606e3ab25329b9f2d7e06faad81121b5ec43383bc2eb6d5a3bc28b60113bde8a" or p["expires"] < time.time():
-            raise ValueError("scope")
-        return web_reference(client_for(p), p)
+        return review_web_receipt(client_for(p), p)
     if p["op"] == "inspect":
         if p.get("view") == "daily_ad":
             from app.jc_performance import monitor
