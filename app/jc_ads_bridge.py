@@ -397,10 +397,66 @@ def album_draft(c,p):
         verify_campaign()
         stage="create_creative"
         live()
-        c.settings.meta_instagram_user_id=""
-        cta={"type":"MESSAGE_PAGE"}
-        created["creative"]=c.create_ad_creative(plan,slot,post,destination_type_override="MESSENGER",
-                                            extra_payload_overrides={"call_to_action":cta})
+        stage="reference"
+        ref=creative_summary(c,p["reference"],reference=True)
+        require(ref.get("object_story_id")==p["reference_story"] and
+                ref.get("destination")=="MESSENGER" and ref.get("call_to_action_type")=="MESSAGE_PAGE"
+                and ref.get("optimization")=="DEGREES_OF_FREEDOM" and "bodies" in ref.get("feed_fields",[]),
+                "reference")
+        stage="creative_preflight"
+        creative_name=slot.ad_name+"_CR"
+        existing=c._request("GET","/"+c.ad_account_id+"/adcreatives",params=dict(
+            fields="id,name,object_story_id,effective_object_story_id",limit=80))
+        for prior in existing["data"]:
+            require(prior.get("name")!=creative_name and story not in
+                    (prior.get("object_story_id"),prior.get("effective_object_story_id")),"creative_exists")
+        checks["variants"]=[]
+        def detail(ex):
+            if not re.match(r"Meta API loi \(400\):",str(ex)):
+                raise ex
+            clean=str(ex)[:320]
+            if re.search(r"(?i)https?://|access.token|bearer|[\w-]{40,}",clean):
+                return "invalid"
+            return clean
+        asset=dict(bodies=[{"text":row["message"]}],optimization_type="DEGREES_OF_FREEDOM")
+        cta={"type":"MESSAGE_PAGE","value":{"app_destination":"MESSENGER"}}
+        direct={"type":"MESSAGE_PAGE","value":{"link":"https://m.me/"+page}}
+        options=[
+          ("album",{"asset_feed_spec":asset,"call_to_action":cta}),
+          ("messenger_link",{"call_to_action":direct}),
+          ("message_button",{"asset_feed_spec":asset,"call_to_action":{"type":"MESSAGE_PAGE"}})
+        ]
+        path="/"+c.ad_account_id+"/adcreatives"
+        for label,config in options:
+            live()
+            stage="creative_preflight"
+            body=dict(name=creative_name,object_story_id=story,page_welcome_message=welcome,**config)
+            if label!="messenger_link" and c.settings.meta_instagram_user_id:
+                body["instagram_user_id"]=c.settings.meta_instagram_user_id
+            step={"mode":label}
+            checks["variants"].append(step)
+            try:
+                answer=c._request("POST",path,data=dict(body,execution_options=["validate_only"]),
+                    access_token=c._get_creative_access_token())
+            except MetaApiError as exc:
+                step["validation"]=detail(exc)
+                if not re.search(r"\bcode=100\b",str(exc)):raise
+                continue
+            if answer.get("id"):
+                created["creative"]=answer["id"]
+                break
+            require(answer.get("success") is True, "no_validation")
+            step["validation"]=True
+            stage="create_creative"
+            live()
+            try:
+                created["creative"]=c._request("POST",path,data=body,
+                            access_token=c._get_creative_access_token())["id"]
+                break
+            except MetaApiError as exc:
+                step["rejected"]=detail(exc)
+                if not re.search(r"\bcode=100\b",str(exc)):raise
+        require(created.get("creative"),"creative")
         stage="verify_creative"
         verify_creative()
         stage="create_group"
@@ -442,7 +498,7 @@ def album_draft(c,p):
 def execute(p):
     if p.get("op")=="album_paused":
         payload=json.dumps(p,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()
-        if hashlib.sha256(payload).hexdigest()!="748ac168e0e8fd0c7026e5ca78ef309051c3a59c5e6f32eacbd3a459a6d72e73" or p["expires"]<=time.time():
+        if hashlib.sha256(payload).hexdigest()!="61a6b1edb4475cb856fcb214759fe9da87f10d7b7f9f37c6b219b511dd5e2377" or p["expires"]<=time.time():
             raise ValueError("Denied")
         return album_draft(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
