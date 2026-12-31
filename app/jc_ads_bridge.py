@@ -311,6 +311,9 @@ def execute(p):
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
     if p["op"] == "inspect":
+        if p.get("view") == "collection_history":
+            from app.jc_collection_history import history
+            return history(client_for(p), p)
         if p.get("view") == "page_posts":
             from app.jc_post_insights import page_report
             return page_report(client_for(p), p)
