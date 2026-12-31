@@ -19,8 +19,7 @@ BASIC = "id,created_time,message,permalink_url,attachments{media_type,type}"
 TOTALS = "reactions.limit(0).summary(true),comments.limit(0).summary(true),shares"
 VIEWS = "insights.metric(post_media_view).period(lifetime)"
 SPLIT = "sources:insights.metric(post_media_view).period(lifetime).breakdown(is_from_ads)"
-STAGES = (BASIC+","+TOTALS+","+VIEWS+","+SPLIT,
-          BASIC+","+TOTALS+","+VIEWS, BASIC+","+TOTALS, BASIC)
+VIEWERS = "audience:insights.metric(post_total_media_view_unique).period(lifetime)"
 RATE = {4, 17, 32, 613, 80000, 80001, 80004}
 
 
@@ -100,27 +99,79 @@ def normalize(row, page):
                 comments=total("comments"), shares=count((row.get("shares") or {}).get("count")))
 
 
+def add_stats(c, page, token, since, now, out):
+    """A denied metric must not suppress other counters or the list of posts."""
+    targets = {row["story"]:row for row in out["posts"]}
+    if not targets:
+        return
+    def collect(label, fields):
+        after = None
+        for _ in range(5):
+            params = dict(fields="id," + fields, limit=40, since=int(since.timestamp()), until=int(now.timestamp()))
+            if after:
+                params["after"] = after
+            try:
+                batch = c._request("GET", "/"+page+"/posts",params=params,access_token=token or None)
+            except Exception as exc:
+                failure = error(exc)
+                out["warnings"].append(label+":"+failure)
+                return failure
+            for raw in batch.get("data", []):
+                item = targets.get(raw.get("id"))
+                if not item:
+                    continue
+                row = normalize(dict(raw,created_time=item["published"]),page)
+                for k in ("views","organic","paid","reactions","comments","shares"):
+                    if row[k] is not None:
+                        item[k] = row[k]
+                for metric in (raw.get("audience") or {}).get("data",[]):
+                    values = metric.get("values") or []
+                    if metric.get("name")=="post_total_media_view_unique" and len(values)==1:
+                        item["viewers"] = count(values[0].get("value"))
+            paging = batch.get("paging") or {}
+            if not paging.get("next"):
+                return None
+            after = (paging.get("cursors") or {}).get("after")
+            if not after:
+                break
+        out["warnings"].append(label+":partial")
+        return None
+
+    stop = ("rate_limit","token_invalid","graph_code_190")
+    problem = collect("engagement", TOTALS)
+    if problem in stop:
+        return
+    if problem:
+        for field in TOTALS.split(","):
+            if collect(field.split(".")[0],field) in stop:
+                return
+    views_error = collect("views", VIEWS)
+    if views_error:
+        return
+    if collect("split",SPLIT) in stop:
+        return
+    collect("viewers",VIEWERS)
+    for item in out["posts"]:
+        if None not in (item["organic"],item["paid"],item["views"]) and item["organic"]+item["paid"]!=item["views"]:
+            item["organic"]=item["paid"]=None
+
+
 def posts(c, page, token, since, now):
     out = dict(posts=[], warnings=[], complete=False)
     seen, cursors = set(), set()
-    stage, after = 0, None
+    after = None
     for _ in range(5):
         params = dict(limit=40, since=int(since.timestamp()), until=int(now.timestamp()))
         if after:
             params["after"] = after
-        while True:
-            try:
-                batch = c._request("GET", "/"+page+"/posts", params=dict(params,fields=STAGES[stage]),
-                                   access_token=token or None)
-                if not isinstance(batch.get("data"), list):
-                    raise ValueError("posts")
-                break
-            except Exception as exc:
-                problem = error(exc)
-                out["warnings"].append("fields_"+str(stage)+":"+problem)
-                if problem in ("rate_limit","token_invalid","graph_code_190") or stage+1==len(STAGES):
-                    return out
-                stage += 1
+        try:
+            batch = c._request("GET", "/"+page+"/posts", params=dict(params,fields=BASIC),
+                               access_token=token or None)
+            if not isinstance(batch.get("data"), list):
+                raise ValueError("posts")
+        except Exception as exc:
+            out["warnings"].append("posts:"+error(exc))
+            return out
         for raw in batch["data"]:
             try:
                 row = normalize(raw, page)
@@ -141,6 +192,10 @@ def posts(c, page, token, since, now):
         cursors.add(after)
     if not out["complete"]:
         out["warnings"].append("partial")
+    try:
+        add_stats(c,page,token,since,now,out)
+    except Exception as exc:
+        out["warnings"].append("metrics:"+error(exc))
     return out
 
 
@@ -198,5 +253,8 @@ def page_report(c, request):
             out["pages"][name] = result
         except Exception as exc:
             out["pages"][name] = dict(posts=[],complete=False,warnings=[error(exc)])
-    out["active_stories"],out["active_warning"] = active_stories(c)
+    try:
+        out["active_stories"],out["active_warning"] = active_stories(c)
+    except Exception as exc:
+        out["active_stories"],out["active_warning"] = [], error(exc)
     return out
