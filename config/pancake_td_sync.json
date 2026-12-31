@@ -43,6 +43,7 @@
     "order_created_ts_paths": ["inserted_at_timestamp", "created_at_timestamp"],
     "order_created_at_paths": ["inserted_at", "created_at", "createdAt", "updated_at"],
     "items_paths": ["items[]"],
+    "strict_size_shop_ids": ["407330767"],
     "item_code_paths": [
       "variation_info.product_id",
       "variation_info.custom_id",

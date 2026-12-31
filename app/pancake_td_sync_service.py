@@ -323,6 +323,7 @@ class PancakeToThaiDuongSyncService:
         local_processed_ids = set(str(key).strip() for key in processed_store.keys() if str(key).strip())
         max_seen_ts = cursor_ts
         manual_force_retry_failed = bool(normalized_manual_order_code)
+        check_sizes = self._strict_size_enabled(cfg)
         cancel_watch_orders = self._collect_cancel_watch_orders(
             state=state,
             cfg=cfg,
@@ -435,7 +436,7 @@ class PancakeToThaiDuongSyncService:
                     content_error_store=content_error_store,
                     summary=summary,
                 )
-                if manual_force_retry_failed:
+                if manual_force_retry_failed and not (check_sizes and content_error_store.get(order_id)):
                     self._sync_existing_order_metadata_manual(
                         order=order,
                         order_id=order_id,
@@ -480,7 +481,7 @@ class PancakeToThaiDuongSyncService:
                         content_error_store=content_error_store,
                         summary=summary,
                     )
-                    if manual_force_retry_failed:
+                    if manual_force_retry_failed and not (check_sizes and content_error_store.get(order_id)):
                         self._sync_existing_order_metadata_manual(
                             order=order,
                             order_id=order_id,
@@ -963,6 +964,8 @@ class PancakeToThaiDuongSyncService:
                 f"Dữ liệu đơn Thái Dương không hợp lệ khi đồng bộ lại cho {order_code or order_id}."
             )
             return
+        if self._strict_size_enabled(cfg) and self._is_remote_order_locked_for_edit(first_row, cfg):
+            return
 
         create_result_like = {
             **first_row,
@@ -1202,6 +1205,9 @@ class PancakeToThaiDuongSyncService:
         fingerprint = self._products_fingerprint(desired_products)
         previous_fingerprint = str(content_fingerprint_store.get(order_id) or "").strip()
         if previous_fingerprint and previous_fingerprint == fingerprint:
+            # A corrected POS variant may resolve to the last verified product list.
+            if self._strict_size_enabled(cfg):
+                content_error_store.pop(order_id, None)
             summary["products_skipped"] = self._to_int(summary.get("products_skipped")) + 1
             return
 
@@ -2515,6 +2521,7 @@ class PancakeToThaiDuongSyncService:
 
         td_index = self._load_product_index(cfg, color_alias)
         thai_sku_catalog = self._load_thai_sku_catalog(cfg)
+        strict_size = self._strict_size_enabled(cfg)
         code_paths = self._as_list(pancake_cfg.get("item_code_paths"))
         color_paths = self._as_list(pancake_cfg.get("item_color_paths"))
         qty_paths = self._as_list(pancake_cfg.get("item_quantity_paths"))
@@ -2607,10 +2614,20 @@ class PancakeToThaiDuongSyncService:
                         f"cho mã nhãn '{thai_mapping.brand_variant_code}'."
                     )
                 candidates = exact_candidates
+            required_size = None
+            if strict_size:
+                if not color_raw:
+                    # Some POS variants carry only the SKU, e.g. NUDE BEIGE -> Hồng.
+                    normalized = self._normalize_compare_text(selection_sku)
+                    color_keys.extend(alias for key, alias in color_alias.items() if key and key in normalized)
+                required_size = self._pancake_item_size(item, code_raw, color_keys)
+                if not required_size and thai_mapping is not None:
+                    required_size = self._size_key(thai_mapping.size)
             pick = self._select_product_candidate(
                 candidates,
                 source_sku=selection_sku,
                 color_keys=color_keys,
+                required_size=required_size,
             )
             mapped_items.append(
                 {
@@ -2629,12 +2646,75 @@ class PancakeToThaiDuongSyncService:
             )
         return mapped_items
 
+    def _strict_size_enabled(self, cfg: dict[str, Any]) -> bool:
+        pancake = cfg.get("pancake")
+        if not isinstance(pancake, dict):
+            return False
+        return str(self.settings.pancake_shop_id) in self._as_list(pancake.get("strict_size_shop_ids"))
+
+    @staticmethod
+    def _size_key(token: str) -> str:
+        token = token.upper()
+        if token.startswith(("FREE", "ONE")):
+            return "FS"
+        if re.fullmatch(r"[2-5]XL", token):
+            return "X" * int(token[0]) + "L"
+        return token
+
+    @classmethod
+    def _size_tokens(cls, value: Any, color_keys: list[str] | None = None) -> set[str]:
+        text = re.sub(r"\s*/\s*", "/", str(value or "").strip().upper())
+        pattern = r"S/M|L/XL|X{0,3}S|M|X{0,5}L|[2-5]XL|FREE[ _-]?SIZE|ONE[ _-]?SIZE|FS"
+        tokens = re.findall(rf"(?:^|[-_:,(/\s])({pattern})(?=$|[-_:,)/\s])", text)
+        # Accept a compact suffix only after a product number and a complete,
+        # known color. The last letter of an arbitrary word is not a size.
+        if not tokens and color_keys:
+            compact = cls._normalize_sku(text)
+            for key in color_keys:
+                color = cls._normalize_sku(key)
+                if len(color) < 2:
+                    continue
+                match = re.search(rf"\d{re.escape(color)}({pattern})$", compact)
+                if match:
+                    tokens.append(match.group(1))
+        return {cls._size_key(token) for token in tokens}
+
+    def _pancake_item_size(self, item: dict[str, Any], sku: str, color_keys: list[str]) -> str:
+        # POS may compact a whole variant into display_id. Its SIZE field still
+        # identifies the selected item independently of the product name.
+        values = self._extract_values(item, ["variation_info.size", "variant.size", "size"])
+        for field in self._extract_values(item, ["variation_info.fields[]", "fields[]", "variant.fields[]"]):
+            if not isinstance(field, dict):
+                continue
+            label = self._normalize_compare_text(str(field.get("name") or "")).rstrip(":")
+            if label in {"size", "kichthuoc", "kichco", "ไซซ์", "ไซส์"}:
+                values.extend(field.get(key) for key in ("value", "keyValue", "key_value"))
+        for detail in self._extract_values(item, ["variation_info.detail", "detail"]):
+            values.extend(re.findall(r"(?:^|[,;|])\s*(?:size|kích thước|kích cỡ)\s*:\s*([^,;|]+)", str(detail), re.I))
+        sizes: set[str] = set()
+        for value in values:
+            if not str(value or "").strip():
+                continue
+            tokens = self._size_tokens(value)
+            if not tokens:
+                raise ValueError(f"Không xác định được size Pancake của SKU '{sku}'.")
+            sizes.update(tokens)
+        for code in self._extract_values(item, [
+            "variation_info.custom_id", "variation_info.sku", "variation_info.code",
+            "variation_info.display_id", "sku", "code",
+        ]):
+            sizes.update(self._size_tokens(code, color_keys))
+        if len(sizes) > 1:
+            raise ValueError(f"Size Pancake mâu thuẫn cho SKU '{sku}': {', '.join(sorted(sizes))}.")
+        return next(iter(sizes), "")
+
     def _select_product_candidate(
         self,
         candidates: list[dict[str, Any]],
         *,
         source_sku: str,
         color_keys: list[str],
+        required_size: str | None = None,
     ) -> dict[str, Any]:
         unique_candidates: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
@@ -2653,7 +2733,41 @@ class PancakeToThaiDuongSyncService:
         if not unique_candidates:
             raise ValueError(f"Không có biến thể Thái Dương hợp lệ cho SKU '{source_sku}'.")
 
-        source_size = self._extract_size_key(source_sku)
+        if required_size is not None:
+            # The outgoing payload identifies a variant by SKU alone. A different
+            # or unverified size cannot win on color, style, or catalog order.
+            colors = self._sku_color_tokens(source_sku)
+            for key in color_keys:
+                colors.update(self._sku_color_tokens(key))
+            compact_colors = [*color_keys, *colors]
+            sized = []
+            for row in unique_candidates:
+                sku_sizes = self._size_tokens(row.get("sku"), compact_colors)
+                declared = str(row.get("size") or "").strip()
+                if declared and (not sku_sizes or self._size_tokens(declared) != sku_sizes):
+                    # The API sends only the SKU, so a conflicting size cannot be disambiguated.
+                    continue
+                sized.append((row, sku_sizes))
+            if required_size:
+                unique_candidates = [row for row, sizes in sized if sizes == {required_size}]
+            elif any(sizes - {"FS"} for _, sizes in sized):
+                raise ValueError(f"Thiếu size Pancake cho SKU '{source_sku}' có biến thể size trên Thái Dương.")
+            else:
+                unique_candidates = [row for row, _ in sized]
+            if not unique_candidates:
+                raise ValueError(f"Không tìm thấy SKU '{source_sku}' đúng size {required_size} trên Thái Dương.")
+
+            if colors:
+                compatible = []
+                for row in unique_candidates:
+                    candidate_colors = self._sku_color_tokens(f"{row.get('sku', '')} {row.get('color', '')}")
+                    if not candidate_colors or candidate_colors & colors:
+                        compatible.append(row)
+                if not compatible:
+                    raise ValueError(f"Không tìm thấy SKU '{source_sku}' đúng cả màu và size trên Thái Dương.")
+                unique_candidates = compatible
+
+        source_size = self._extract_size_key(source_sku) if required_size is None else ""
         ignored_color_keys = {
             "ao",
             "vay",
@@ -2703,7 +2817,13 @@ class PancakeToThaiDuongSyncService:
                     score += 40 + len(descriptor)
             return score, matched_color_length
 
-        return max(unique_candidates, key=_score)
+        best = max(unique_candidates, key=_score)
+        if required_size is not None and any(
+            row.get("sku") != best.get("sku") and _score(row) == _score(best)
+            for row in unique_candidates
+        ):
+            raise ValueError(f"Nhiều biến thể Thái Dương cùng khớp SKU '{source_sku}', cần kiểm tra màu và size.")
+        return best
 
     @classmethod
     def _sku_color_tokens(cls, value: str) -> set[str]:
@@ -3437,6 +3557,7 @@ class PancakeToThaiDuongSyncService:
                             "product_id": product_id,
                             "variant_id": variant_id,
                             "sku": code,
+                            "size": variant.get("size") or variant.get("sizeName"),
                             "color": color,
                             "name": name,
                         },
@@ -3452,6 +3573,7 @@ class PancakeToThaiDuongSyncService:
                     "product_id": base_product_id,
                     "variant_id": self._extract_first_value(row, variant_id_paths),
                     "sku": base_code,
+                    "size": row.get("size") or row.get("sizeName"),
                     "color": base_color,
                     "name": base_name,
                 },
