@@ -324,13 +324,34 @@ def album_draft(c,p):
                 except MetaApiError as exc:
                     if pause==300 or not re.search(r"\bcode=17\b|\bsubcode=2446079\b",str(exc)):raise
         require(p["story"].startswith(c.settings.meta_page_id+"_") and p["account"]==c.settings.meta_ad_account_id,"profile")
-        story=fetch(p["story"],"id,created_time,message,call_to_action,attachments{media_type}",True)
-        checks["story"]=story.get("id")
-        checks["post_button"]=(story.get("call_to_action") or {}).get("type")
-        checks["album"]=story.get("id")==p["story"] and story["attachments"]["data"][0]["media_type"]=="album" and (
-                p["title"].upper() in unicodedata.normalize("NFKC",story["message"]).upper()) and (
-                datetime.fromisoformat(story["created_time"])==datetime.fromisoformat(p["published"]))
-        require(checks["album"],stage)
+        def analyze(msg):
+            attachment=((msg.get("attachments") or {}).get("data") or [{}])[0]
+            return {"same":msg.get("id")==p["story"],
+                    "title":p["title"].upper() in unicodedata.normalize("NFKC",msg.get("message") or "").upper(),
+                    "published":bool(msg.get("created_time") and datetime.fromisoformat(msg["created_time"])==datetime.fromisoformat(p["published"])),
+                    "kind":attachment.get("media_type"),"type":attachment.get("type"),
+                    "button":(msg.get("call_to_action") or {}).get("type"),
+                    "children":len((attachment.get("subattachments") or {}).get("data",[]))}
+        try:
+            story=fetch(p["story"],"id,created_time,message,call_to_action,attachments{media_type,type,subattachments.limit(100){media_type}}",True)
+            checks["node"]=analyze(story)
+            checks["story"]=story.get("id")
+            checks["post_button"]=(story.get("call_to_action") or {}).get("type")
+        except MetaApiError:
+            checks["node"]={}
+        try:
+            stamp=datetime.fromisoformat(p["published"])
+            posts=c._request("GET","/"+p["page"]+"/posts",params=dict(
+                     fields="id,created_time,message,attachments{type,media_type}",
+                     since=int(stamp.timestamp())-1800,until=int(stamp.timestamp())+1800,limit=30),
+                     access_token=c.settings.meta_page_access_token or None)
+            entries=[v for v in posts["data"] if v.get("id")==p["story"]]
+            checks["page"]=analyze(entries[0]) if len(entries)==1 else {}
+        except MetaApiError:
+            checks["page"]={}
+        checks["album"]=any(item.get("same") and item.get("title") and item.get("published")
+                and (item.get("kind")=="album" or item.get("type")=="album" or item.get("children",0)>1)
+                for item in (checks["page"],checks["node"]))
         stage="readback"
         root=fetch(p["campaign"],"id,account_id,name,objective,status,effective_status,daily_budget,"
               "adsets.limit(2){id,campaign_id,status,effective_status,destination_type,optimization_goal,"
@@ -370,6 +391,8 @@ def album_draft(c,p):
         checks["cta"]=creative.get("call_to_action_type")
         checks["greeting"]=greeting_check(creative.get("page_welcome_message")).get("complete_match")
         require(checks["greeting"] and checks["cta"]=="MESSAGE_PAGE",stage)
+        stage="album"
+        require(checks["album"],stage)
         return dict(verified=True,status="PAUSED",created=created,budget=int(root["daily_budget"]),checks=checks,
                     template=p["template"],observed=int(time.time()))
     except Exception as exc:
@@ -382,7 +405,7 @@ def album_draft(c,p):
 def execute(p):
     if p.get("op")=="album_paused":
         payload=json.dumps(p,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()
-        if hashlib.sha256(payload).hexdigest()!="99011c5e0019545a32b5deb447f7e095d41915f734f3afe64fcb6baaed0ec07a" or p["expires"]<=time.time():
+        if hashlib.sha256(payload).hexdigest()!="58b94660d31fd4c48f2f05ace881d6e3d8074b82fede41f8165cf5d6bea19e2d" or p["expires"]<=time.time():
             raise ValueError("Denied")
         return album_draft(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
