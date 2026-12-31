@@ -356,9 +356,25 @@ def limited_job(c, p):
         adname = (name.split("|" + t["sku"] + "|")[0] + "|SKU:" + t["sku"]
                   + "|MED:Carousel|" + t["label"] + "|" + t["owner"])
         slot = SimpleNamespace(label=t["label"], ad_name=adname, adset_name=name + " - Facebook Feed")
-        def matches(edge):
-            return [x for x in list_edge(c, edge, "id,name,status,effective_status")
-                    if t["sku"].upper() in x["name"].upper() and x["status"] not in ("ARCHIVED", "DELETED")]
+        made.update(json.loads(p["anchor"]))
+        observe=p["kind"]=="observe"
+        require(p["kind"] in ("enable","observe") and made["creative"]==p["media"] and made["images"]==p["hashes"]
+                and len(made["ads"])==len(made["groups"])==2 and made["campaign"]!=p["campaign"],"scope")
+        labels=[slot.adset_name+" D"+str(i+1) for i in range(2)]
+        names=[adname.replace("|"+t["owner"],"|D"+str(i+1)+"|"+t["owner"]) for i in range(2)]
+        def refresh():
+            keys=("name,status,effective_status,objective,daily_budget,lifetime_budget,is_adset_budget_sharing_enabled,"
+                  "adsets.limit(3){id,account_id,name,campaign_id,status,effective_status,lifetime_budget,daily_budget,"
+                  "targeting,optimization_goal,destination_type,promoted_object,start_time,end_time},"
+                  "ads.limit(3){id,account_id,name,status,effective_status,campaign_id,adset_id,creative{id}}")
+            row=read(made["campaign"],keys)
+            for key,edge in (("groups","adsets"),("ads","ads")):
+                section=row.pop(edge)
+                require(not section.get("paging",{}).get("next") and len(section["data"])==2,"children")
+                nodes={a["id"]:a for a in section["data"]}
+                require(set(nodes)==set(made[key]) and all(x["account_id"]==account for x in nodes.values()),"children")
+                out[key]=[nodes[item] for item in made[key]]
+            out["campaign"]=row
         def creative():
             cr = read(made["creative"], "object_story_spec")
             spec = cr["object_story_spec"]
@@ -375,37 +391,13 @@ def limited_job(c, p):
                         caption=data["message"], hashes=photos)
         def stamp(value):
             return int(datetime.fromisoformat(value).timestamp())
-        require(p["kind"] in ("sequential", "observe"), "action")
-        made.update(creative=p["media"], images=p["hashes"], groups=[], ads=[])
-        step = "check_creative"
-        out["creative"] = creative()
-        out["prior"] = prior()
-        observe = p["kind"] == "observe"
-        out.update(groups=[],ads=[])
-        labels = [slot.adset_name + " D" + str(i+1) for i in range(2)]
-        names = [adname.replace("|"+t["owner"], "|D"+str(i+1)+"|"+t["owner"]) for i in range(2)]
-
-        def switch(k):
-            live()
-            require(not observe and k in [made["campaign"], *made["groups"], *made["ads"]]
-                    and k not in (p["campaign"],p["group"],p["ad"]), "scope")
-            c.update_status(k, "ACTIVE")
-            out["changes"].append(k)
-            ack(k, "ACTIVE")
-
         def campaign(state):
-            r = read(made["campaign"], "name,status,effective_status,objective,daily_budget,lifetime_budget,is_adset_budget_sharing_enabled")
-            out["campaign"] = r
+            r=out["campaign"]
             require(r["name"] == name and r["status"] == state and r["objective"] == t["objective"]
                     and not int(r.get("daily_budget") or 0) and not int(r.get("lifetime_budget") or 0)
                     and not r.get("is_adset_budget_sharing_enabled"), "campaign")
         def group(i, state):
-            x = read(made["groups"][i], "name,status,effective_status,campaign_id,lifetime_budget,daily_budget,"
-                     "targeting,optimization_goal,destination_type,promoted_object,start_time,end_time,attribution_spec")
-            if len(out["groups"])==i:
-                out["groups"].append(x)
-            else:
-                out["groups"][i]=x
+            x=out["groups"][i]
             require(x["name"]==labels[i] and x["status"]==state and x["campaign_id"]==made["campaign"]
                     and x["optimization_goal"]=="OFFSITE_CONVERSIONS" and x["destination_type"] in ("UNDEFINED","WEBSITE")
                     and x["promoted_object"]["pixel_id"]==p["pixel"]
@@ -415,86 +407,42 @@ def limited_job(c, p):
                     and tr["geo_locations"]["countries"]==["TH"] and tr["publisher_platforms"]==["facebook"]
                     and tr["facebook_positions"]==["feed"] and not tr.get("flexible_spec")
                     and not tr.get("targeting_automation",{}).get("advantage_audience"), "audience")
-            if observe and i==0:
-                made["start"]=stamp(x["start_time"])
             require(stamp(x["end_time"])==made["start"]+86400*(i+1)
                     and stamp(x["start_time"])==made["start"]+86400*i
                     and int(x["lifetime_budget"])==t["budget"] and not int(x.get("daily_budget") or 0), "limits")
         def ad(i,state):
-            a=read(made["ads"][i],"status,effective_status,name,campaign_id,adset_id,creative{id}")
-            if len(out["ads"])==i:
-                out["ads"].append(a)
-            else:
-                out["ads"][i]=a
+            a=out["ads"][i]
             require(a["name"]==names[i] and a["status"]==state and a["adset_id"]==made["groups"][i]
                     and a["campaign_id"]==made["campaign"] and a["creative"]["id"]==made["creative"],"ad")
-        def check(parent, state):
-            campaign(parent)
-            require_children(c,made["campaign"],"adsets",made["groups"])
+        def validate():
+            refresh()
+            require(out["campaign"]["status"] in ("PAUSED","ACTIVE"),"state")
+            campaign(out["campaign"]["status"])
             for i in range(2):
-                group(i,state)
-                ad(i,state)
-                require_children(c,made["groups"][i],"ads",[made["ads"][i]])
+                group(i,"ACTIVE")
+                ad(i,"ACTIVE")
+                require(out["ads"][i]["effective_status"] not in ("DISAPPROVED","WITH_ISSUES"),"review")
             require(sum(int(g["lifetime_budget"]) for g in out["groups"])==t["cap"],"total")
-            creative()
-        step="inventory"
-        found={k:matches(k) for k in ("campaigns","adsets","ads")}
-        out["found"]=found
-        if observe:
-            def exact(edge,label):
-                hits=[v for v in found[edge] if v["name"]==label]
-                require(len(hits)==1,"missing")
-                return hits[0]["id"]
-            made["campaign"]=exact("campaigns",name)
-            campaign("ACTIVE")
-            for i in range(2):
-                made["groups"].append(exact("adsets",labels[i]))
-                made["ads"].append(exact("ads",names[i]))
-        else:
-            require(not any(found.values()),"duplicate")
-            step="pixel"
-            c.settings.meta_pixel_id=os.environ["META_PIXEL_ID"].strip()
-            c.settings.meta_thailand_beneficiary_id=os.getenv("META_THAILAND_UNIVERSAL_BENEFICIARY_ID","").strip()
-            c.settings.meta_thailand_payer_id=os.getenv("META_THAILAND_UNIVERSAL_PAYER_ID","").strip()
-            require(c.settings.meta_pixel_id==p["pixel"] and c.ensure_pixel_can_access()["id"]==p["pixel"],"pixel")
-            c.ensure_ads_token_can_access_page()
-            target=dict(geo_locations={"countries":["TH"]},age_min=t["low"],age_max=t["high"],genders=[t["gender"]],
-                        targeting_automation={"advantage_audience":0},publisher_platforms=["facebook"],facebook_positions=["feed"])
-            step="new_campaign"
-            live()
-            draft=dict(name=name,objective="OUTCOME_SALES",status="PAUSED",buying_type="AUCTION",
-                       special_ad_categories=[],is_adset_budget_sharing_enabled=False)
-            made["campaign"]=c._request("POST","/"+c.ad_account_id+"/campaigns",data=draft)["id"]
-            step="read_campaign"
-            campaign("PAUSED")
-            made["start"]=(int(time.time())//60+4)*60
-            for i in range(2):
-                step="group_"+str(i)
-                live()
-                opts=dict(targeting=target,attribution_spec=[dict(event_type="CLICK_THROUGH",window_days=7),
-                          dict(event_type="VIEW_THROUGH",window_days=1)],bid_strategy="LOWEST_COST_WITHOUT_CAP",
-                          start_time=made["start"]+86400*i,end_time=made["start"]+86400*(i+1),lifetime_budget=t["budget"])
-                plan=SimpleNamespace(raw=dict(customer_lifecycle_strategy="ALL_AUDIENCES",adset_payload_overrides=opts))
-                slot=SimpleNamespace(adset_name=labels[i],ad_name=names[i],label=t["label"])
-                made["groups"].append(c.create_web_adset(plan,made["campaign"],slot))
-                group(i,"PAUSED")
-                step="ad_"+str(i)
-                live()
-                made["ads"].append(c.create_web_ad(plan,slot,made["groups"][i],made["creative"]))
-                ad(i,"PAUSED")
-            step="validate"
-            check("PAUSED","PAUSED")
-            require(time.time()<made["start"],"start")
-            step="enable_children"
-            for k in made["ads"]+made["groups"]:
-                switch(k)
-            step="enable_parent"
-            check("PAUSED","ACTIVE")
-            require(time.time()<made["start"],"start")
-            switch(made["campaign"])
-        step="verify"
-        check("ACTIVE","ACTIVE")
-        out.update(verified=True,checked=int(time.time()))
+            out["creative"]=creative()
+        for attempt in range(5):
+            try:
+                step="validate"
+                validate()
+                if not observe and out["campaign"]["status"]=="PAUSED":
+                    step="parent"
+                    live()
+                    require(time.time()<made["start"]+1800,"start")
+                    c.update_status(made["campaign"],"ACTIVE")
+                    out["changes"].append(made["campaign"])
+                    time.sleep(5)
+                    step="readback"
+                    validate()
+                out.update(verified=out["campaign"]["status"]=="ACTIVE", checked=int(time.time()))
+                break
+            except MetaApiError as err:
+                if "code=17," not in str(err) or attempt>=4:
+                    raise
+                time.sleep(36)
     except Exception as exc:
         out.update(stage=step, error=reason(exc))
         if type(exc) is ValueError and re.fullmatch("[a-z_]{2,30}",str(exc)):
@@ -509,8 +457,8 @@ def limited_job(c, p):
 def execute(p):
     if p.get("op") == "limited_ads":
         allowed = {
-            "70d25e9e1587bfbe97ca0f8aa56b0e75c9b7377ca70158e228fb82a6563eed99",
-            "8e2c2b1cd0512be2988c612efec60fe5ea7739ca8e4531699e837dddff792db7",
+            "39f77725e83296334dd3be6ce43110cb40d87291d0475739f11fc96eaf37b570",
+            "83a2add3c28f683b03051ef9021e6f933c8a961eb6a955a3354eba89f8e0ebf1",
         }
         payload = json.dumps(p, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
         if hashlib.sha256(payload).hexdigest() not in allowed or time.time() >= p["expires"]:
