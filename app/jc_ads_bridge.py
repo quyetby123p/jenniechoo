@@ -311,7 +311,7 @@ def album_draft(c,p):
     import app
     import unicodedata
     from app.jc_reel_draft import read_node, require, configure_groups, verified_group, require_children
-    created={"campaign":p["campaign"]}
+    created={"campaign":p["campaign"],"group":p["group"]}
     checks={}
     stage="profile"
     try:
@@ -343,7 +343,8 @@ def album_draft(c,p):
         if hits:
             return dict(verified=False,stage=stage,matches=len(hits),created=created)
         stage="empty"
-        require_children(c,created["campaign"],"adsets",[])
+        require_children(c,created["campaign"],"adsets",[created["group"]])
+        require_children(c,created["group"],"ads",[])
         checks["empty"]=True
         checks["unique"]=True
         stage="greeting"
@@ -395,7 +396,8 @@ def album_draft(c,p):
                           window=group["attribution_spec"])
         stage="verify_campaign"
         verify_campaign()
-        stage="create_creative"
+        stage="verify_group"
+        verify_group()
         live()
         stage="reference"
         ref=creative_summary(c,p["reference"],reference=True)
@@ -425,29 +427,55 @@ def album_draft(c,p):
             if re.search(r"(?i)https?://|access.token|bearer|[\w-]{40,}",clean):
                 return "invalid"
             return clean
-        stage="create_group"
-        live()
-        verify_campaign()
-        require_children(c,created["campaign"],"adsets",[])
-        created["group"]=c._request("POST","/"+c.ad_account_id+"/adsets",
-                               data=dict(group_data,campaign_id=created["campaign"]))["id"]
-        stage="verify_group"
-        verify_group()
-        require_children(c,created["group"],"ads",[])
+        stage="access"
+        def scope_err(exc):
+            return re.findall(r"\b(?:sub)?code=\d+",str(exc))[:2] or ["unavailable"]
+        try:
+            granted=c._request("GET","/me/permissions",params={"limit":100})
+            keep={"ads_management","pages_read_engagement","pages_manage_ads","pages_messaging","pages_show_list"}
+            checks["scopes"]={v["permission"]:v["status"] for v in granted["data"] if v["permission"] in keep}
+        except MetaApiError as exc:
+            checks["scope_read"]=scope_err(exc)
+        try:
+            tasks=read_node(c,page,"tasks").get("tasks",[])
+            checks["advertise"]=("ADVERTISE" in tasks) if tasks else None
+        except MetaApiError as exc:
+            checks["task_read"]=scope_err(exc)
+        for key,node in (("post",story),("ref",p["reference_story"])):
+            try:
+                old=c._request("GET","/"+node,params=dict(fields="id,call_to_action,status_type"),
+                                   access_token=c.settings.meta_page_access_token or None)
+                checks[key+"_cta"]=(old.get("call_to_action") or {}).get("type")
+                checks[key+"_type"]=old.get("status_type")
+            except MetaApiError as exc:
+                checks[key+"_read"]=scope_err(exc)
+        try:
+            checks["ad_post_read"]=c._request("GET","/"+story,params={"fields":"id,created_time"}).get("id")==story
+        except MetaApiError as exc:
+            checks["ad_post_read"]=scope_err(exc)
+        ig=None
+        try:
+            profile=c._request("GET","/"+page,params=dict(fields="id,instagram_business_account"),
+                              access_token=c.settings.meta_page_access_token or None)
+            linked=(profile.get("instagram_business_account") or {}).get("id")
+            known=read_node(c,p["reference"],"creative{instagram_user_id}")
+            if linked and profile["id"]==page and linked==known["creative"].get("instagram_user_id"):
+                ig=linked
+        except MetaApiError as exc:
+            checks["identity_read"]=scope_err(exc)
+        checks["identity_matched"]=bool(ig)
+        require(checks.get("advertise") is not False and
+                checks.get("scopes",{}).get("ads_management","granted")=="granted","access")
         cta={"type":"MESSAGE_PAGE","value":{"app_destination":"MESSENGER"}}
-        messenger={"ad_formats":["AUTOMATIC_FORMAT"],"call_to_actions":[cta],
-                    "optimization_type":"DOF_MESSAGING_DESTINATION"}
-        options=[
-          ("post",{"call_to_action":cta}),
-          ("destination",{"asset_feed_spec":messenger}),
-          ("post_link",{"call_to_action":{"type":"MESSAGE_PAGE","value":{
-                   "app_destination":"MESSENGER","link":"https://m.me/"+page}}})
-        ]
-        path="/"+c.ad_account_id+"/ads"
-        def empty():
-            verify_campaign()
-            require_children(c,created["campaign"],"adsets",[created["group"]])
-            require_children(c,created["group"],"ads",[])
+        options=[]
+        if checks.get("post_cta")=="MESSAGE_PAGE":
+            options.append(("native_button",{}))
+        if ig and ig!=c.settings.meta_instagram_user_id:
+            options.append(("linked_identity",dict(instagram_user_id=ig,call_to_action=cta)))
+        options.append(("messenger_button",{"asset_feed_spec":dict(ad_formats=["AUTOMATIC_FORMAT"],
+                   call_to_actions=[cta],optimization_type="DOF_MESSAGING_DESTINATION")}))
+        options.append(("inbox_button",{"call_to_action":{"type":"MESSAGE_PAGE","value":{
+                "link":"https://www.facebook.com/messages/t/"+page,"app_destination":"MESSENGER"}}}))
         original_error=c._extract_error_message
         def report(raw):
             try:
@@ -464,51 +492,53 @@ def album_draft(c,p):
                 pass
             return original_error(raw)
         c._extract_error_message=report
-        for label, config in options:
+        path="/"+c.ad_account_id+"/adcreatives"
+        for label,config in options:
             live()
-            stage="validate_ad"
-            creative=dict(name=creative_name,object_story_id=story,page_welcome_message=welcome,**config)
-            if label=="post" and c.settings.meta_instagram_user_id:
-                creative["instagram_user_id"]=c.settings.meta_instagram_user_id
-            body=dict(name=slot.ad_name,adset_id=created["group"],status="PAUSED",creative=creative)
+            stage="creative_preflight"
+            body=dict(name=creative_name,object_story_id=story,page_welcome_message=welcome,**config)
+            require_children(c,created["group"],"ads",[])
             step={"mode":label}
             checks["variants"].append(step)
             try:
-                answer=c._request("POST",path,data=dict(body,execution_options=["validate_only"]))
+                answer=c._request("POST",path,data=dict(body,execution_options=["validate_only"]),
+                    access_token=c._get_creative_access_token())
             except MetaApiError as exc:
                 step["validation"]=detail(exc)
                 if not re.search(r"\bcode=100\b",str(exc)) or step.get("transient"):raise
                 continue
             if answer.get("id"):
-                created["ad"]=answer["id"]
+                created["creative"]=answer["id"]
                 break
             require(answer.get("success") is True, "no_validation")
             step["validation"]=True
-            stage="create_ad"
-            empty()
+            stage="create_creative"
             live()
             try:
-                created["ad"]=c._request("POST",path,data=body)["id"]
+                created["creative"]=c._request("POST",path,data=body,
+                            access_token=c._get_creative_access_token())["id"]
                 break
             except MetaApiError as exc:
                 step["rejected"]=detail(exc)
                 if not re.search(r"\bcode=100\b",str(exc)) or step.get("transient"):raise
-                empty()
-                prior=c._request("GET","/"+c.ad_account_id+"/adcreatives",params=dict(
-                        fields="id,name,object_story_id,effective_object_story_id",limit=80))
-                require(not any(v.get("name")==creative_name or story in
-                      (v.get("object_story_id"),v.get("effective_object_story_id")) for v in prior["data"]),
-                      "creative_exists")
-        require(created.get("ad"),"ad")
+        require(created.get("creative"),"creative")
+        stage="verify_creative"
+        verify_creative()
+        stage="verify_group"
+        verify_campaign()
+        require_children(c,created["campaign"],"adsets",[created["group"]])
+        require_children(c,created["group"],"ads",[]) 
+        stage="verify_group"
+        verify_group()
+        stage="create_ad"
+        live()
+        created["ad"]=c.create_ad(plan,slot,created["group"],created["creative"],destination_type_override="MESSENGER")
         stage="verify_ad"
         ad=read_node(c,created["ad"],"name,account_id,campaign_id,adset_id,status,creative{id}")
-        created["creative"]=ad["creative"]["id"]
         require(ad["account_id"]==c.settings.meta_ad_account_id and ad["campaign_id"]==created["campaign"]
                 and ad["status"]=="PAUSED" and ad["adset_id"]==created["group"] and ad["name"]==p["ad_name"]
                 and ad["creative"]["id"]==created["creative"],stage)
         checks["ad"]=ad["status"]
-        stage="verify_creative"
-        verify_creative()
         stage="readback"
         verify_campaign()
         verify_group()
@@ -533,7 +563,7 @@ def album_draft(c,p):
 def execute(p):
     if p.get("op")=="album_paused":
         payload=json.dumps(p,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()
-        if hashlib.sha256(payload).hexdigest()!="3daf8ca7152ce3686b3ab0a919f71e14571f2c178d00bce9d7f33280cb36afcd" or p["expires"]<=time.time():
+        if hashlib.sha256(payload).hexdigest()!="b8e4aaf21d2f9b25bdf38a795af7ee030b7ff0966d4720cbbea4c8d41f83f042" or p["expires"]<=time.time():
             raise ValueError("Denied")
         return album_draft(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
