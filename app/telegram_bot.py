@@ -65,7 +65,7 @@ from app.models import (
     PlannedCampaign,
     WebAdsInput,
 )
-from app.pancake_td_sync_service import PancakeToThaiDuongSyncService
+from app.pancake_td_sync_service import PancakeToThaiDuongSyncService, split_sync_message
 from app.reconcile_cod_service import ReconcileCodService
 from app.reconcile_cod_sheet_service import ReconcileCodSheetService
 from app.rollback_service import RollbackService
@@ -5096,12 +5096,8 @@ class TelegramAdsBot:
                         report,
                         trigger_label="Đồng bộ tự động Pancake -> Thái Dương",
                     )
-                    if len(text) > 3800:
-                        text = text[:3760] + "\n...\n(Đã rút gọn vì thông báo quá dài)"
-                    await self._bot.send_message(
-                        chat_id=notify_chat_id,
-                        text=text,
-                    )
+                    for part in split_sync_message(text):
+                        await self._bot.send_message(chat_id=notify_chat_id, text=part)
                 except Exception:  # noqa: BLE001
                     self.logger.exception("Gui thong bao Pancake -> Thai Duong that bai")
             await asyncio.sleep(interval_seconds)
@@ -5137,12 +5133,8 @@ class TelegramAdsBot:
             report,
             trigger_label=trigger_label,
         )
-        if len(text) > 3800:
-            text = text[:3760] + "\n...\n(Đã rút gọn vì thông báo quá dài)"
-        await self._bot.send_message(
-            chat_id=chat_id,
-            text=text,
-        )
+        for part in split_sync_message(text):
+            await self._bot.send_message(chat_id=chat_id, text=part)
 
     def _seconds_until_next_daily_report_schedule(self) -> tuple[int, str]:
         tzinfo = self._resolve_timezone()
