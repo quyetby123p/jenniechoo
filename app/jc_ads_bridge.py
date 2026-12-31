@@ -308,7 +308,6 @@ def inspect(c, p):
 
 def limited_job(c, p):
     """Authenticated, expiring requests. All write parameters must match the preapproved body."""
-    import base64
     from app.jc_reel_draft import read_node, require, require_children
     from app.campaign_planner import _campaign_name
 
@@ -333,17 +332,6 @@ def limited_job(c, p):
                 return obj
         raise ValueError("state")
 
-    def status(node, desired):
-        live()
-        if desired == "PAUSED":
-            require(p["kind"] == "pause" and node == p["ad"], "scope")
-        else:
-            require(p["kind"] == "test" and desired == "ACTIVE"
-                    and node in [made[k] for k in ("ad", "group", "campaign")], "scope")
-        c.update_status(node, desired)
-        out["changes"].append(node)
-        return ack(node, desired)
-
     def prior():
         ad = read(p["ad"], "name,status,effective_status,campaign_id,adset_id,creative{id}")
         group = read(p["group"], "status,effective_status,campaign_id,optimization_goal,promoted_object")
@@ -352,46 +340,11 @@ def limited_job(c, p):
                 and ad["adset_id"] == group["id"], "lineage")
         return {"ad": ad, "group": group, "campaign": camp}
 
-    def single_pause():
-        before = prior()
-        out["before"] = before
-        a, g, b = (before[k] for k in ("ad", "group", "campaign"))
-        require(a["name"] == p["expected"] and int(b["daily_budget"]) == p["prior"]
-                and b["objective"] == "OUTCOME_SALES" and g["optimization_goal"] == "OFFSITE_CONVERSIONS"
-                and g["promoted_object"]["pixel_id"] == p["pixel"]
-                and g["promoted_object"]["custom_event_type"] == "PURCHASE", "prior")
-        if a["status"] == "PAUSED":
-            out.update(verified=True, after=before)
-            return
-        require(all(r["status"] == r["effective_status"] == "ACTIVE" for r in (a, g, b)), "state")
-        require(str(datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date()) == p["until"], "date")
-        dates = dict(since=p["since"], until=p["until"])
-        res = c._request("GET", "/" + a["id"] + "/insights",
-                params=dict(fields="ad_id,spend,actions", level="ad", time_range=json.dumps(dates),
-                            use_unified_attribution_setting="true"))
-        require(len(res["data"]) == 1 and not res.get("paging", {}).get("next"), "report")
-        row = res["data"][0]
-        require(row["ad_id"] == a["id"] and row["date_start"] == dates["since"]
-                and row["date_stop"] == dates["until"] and float(row["spend"]) > 0
-                and row.get("actions") and not any(e["action_type"] == "offsite_conversion.fb_pixel_purchase"
-                and float(e["value"]) > 0 for e in row["actions"]), "purchase_check")
-        require(prior() == before, "changed")
-        status(a["id"], "PAUSED")
-        after = prior()
-        out["after"] = after
-        require(after["ad"]["status"] == "PAUSED" and after["ad"]["creative"] == a["creative"]
-                and after["group"] == g and after["campaign"] == b, "readback")
-        out["verified"] = True
-
     try:
         live()
         identity = check_identity(c)
         require(identity["account"]["account_status"] == 1 and
                 identity["account"]["timezone_name"] == "Asia/Ho_Chi_Minh", "profile")
-        if p["kind"] == "pause":
-            step = "pause"
-            single_pause()
-            return out
         step = "plan"
         t = json.loads(p["plan"])
         require(t["hours"] == 48 and t["budget"] > 0 and t["cap"] == t["budget"] * 2
@@ -406,13 +359,6 @@ def limited_job(c, p):
         def matches(edge):
             return [x for x in list_edge(c, edge, "id,name,status,effective_status")
                     if t["sku"].upper() in x["name"].upper() and x["status"] not in ("ARCHIVED", "DELETED")]
-        def campaign():
-            return read(made["campaign"], "name,status,effective_status,objective,daily_budget,spend_cap")
-        def group():
-            return read(made["group"], "name,status,effective_status,campaign_id,promoted_object,"
-                        "targeting,optimization_goal,destination_type,start_time,end_time,attribution_spec")
-        def ad():
-            return read(made["ad"], "name,status,effective_status,campaign_id,adset_id,creative{id}")
         def creative():
             cr = read(made["creative"], "object_story_spec")
             spec = cr["object_story_spec"]
@@ -429,126 +375,126 @@ def limited_job(c, p):
                         caption=data["message"], hashes=photos)
         def stamp(value):
             return int(datetime.fromisoformat(value).timestamp())
-        def check_campaign(state):
-            raw = campaign()
-            require(raw["name"] == name and raw["status"] == state and raw["objective"] == t["objective"]
-                    and int(raw["daily_budget"]) == t["budget"] and int(raw.get("spend_cap") or 0) == t["cap"], "cap")
-            return raw
-        def check_group(state):
-            obj = group()
-            tr = obj["targeting"]
-            require(obj["name"] == slot.adset_name and obj["status"] == state
-                    and obj["campaign_id"] == made["campaign"]
-                    and obj["optimization_goal"] == "OFFSITE_CONVERSIONS"
-                    and obj["destination_type"] in ("WEBSITE", "UNDEFINED")
-                    and obj["promoted_object"]["pixel_id"] == p["pixel"]
-                    and obj["promoted_object"]["custom_event_type"] == "PURCHASE", "goal")
-            require(tr["age_min"] == t["low"] and tr["age_max"] == t["high"] and tr["genders"] == [t["gender"]]
-                    and tr["geo_locations"]["countries"] == ["TH"] and tr["publisher_platforms"] == ["facebook"]
-                    and tr["facebook_positions"] == ["feed"] and not tr.get("flexible_spec")
-                    and not tr.get("targeting_automation", {}).get("advantage_audience"), "audience")
-            require(stamp(obj["end_time"]) - stamp(obj["start_time"]) == 48*3600
-                    and ("start" not in made or stamp(obj["start_time"]) == made["start"]), "duration")
-            return obj
-        def check_ad(state):
-            a = ad()
-            require(a["name"] == adname and a["status"] == state and a["campaign_id"] == made["campaign"]
-                    and a["adset_id"] == made["group"] and a["creative"]["id"] == made["creative"], "ad")
-            return a
-        def tree():
-            require_children(c, made["campaign"], "adsets", [made["group"]])
-            require_children(c, made["group"], "ads", [made["ad"]])
-        def report():
-            out.update(campaign=campaign(), group=group(), ad=ad())
-            out["creative"] = creative()
-            tree()
-            check_campaign("ACTIVE")
-            check_group("ACTIVE")
-            check_ad("ACTIVE")
-            out.update(verified=True, checked=int(time.time()))
-        step = "inventory"
-        if p["kind"] == "observe":
-            out["prior"] = prior()
-            out["found"] = {k:matches(k) for k in ("campaigns","adsets","ads")}
-            for k, edge, label in (("campaign","campaigns",name),("group","adsets",slot.adset_name),("ad","ads",adname)):
-                rows = [r for r in out["found"][edge] if r["name"] == label]
-                if len(rows) != 1:
-                    return out
-                made[k] = rows[0]["id"]
-                out[k] = {"campaign":campaign,"group":group,"ad":ad}[k]()
-            made["creative"] = out["ad"]["creative"]["id"]
-            report()
-            return out
-        require(p["kind"] == "test" and not matches("campaigns") and not matches("ads"), "duplicate")
-        step = "identity"
-        c.settings.meta_pixel_id = os.environ["META_PIXEL_ID"].strip()
-        c.settings.meta_thailand_beneficiary_id = os.getenv("META_THAILAND_UNIVERSAL_BENEFICIARY_ID", "").strip()
-        c.settings.meta_thailand_payer_id = os.getenv("META_THAILAND_UNIVERSAL_PAYER_ID", "").strip()
-        require(c.settings.meta_pixel_id == p["pixel"], "pixel")
-        c.ensure_ads_token_can_access_page()
-        require(c.ensure_pixel_can_access()["id"] == p["pixel"], "pixel")
-        step = "photos"
-        pixels = [base64.b64decode(data,validate=True) for data in p["photos"]]
-        require(len(set(pixels)) == 3 and all(x.startswith(b"\xff\xd8") and x.endswith(b"\xff\xd9") for x in pixels), "photos")
-        live()
-        made["images"] = []
-        for i, data in enumerate(pixels):
-            made["images"].append(c.upload_image_asset(data, "item" + str(i) + ".jpg"))
-        require(len(set(made["images"])) == 3, "images")
-        step = "creative"
-        cards = [dict(link=t["url"], image_hash=h, name=title,
-                      call_to_action=dict(type="SHOP_NOW", value={"link": t["url"]}))
-                 for h, title in zip(made["images"], t["titles"])]
-        story = dict(page_id=p["page"],link_data=dict(link=t["url"], message=t["caption"],
-                     child_attachments=cards, multi_share_end_card=False, multi_share_optimized=False))
-        live()
-        made["creative"] = c._request("POST","/"+c.ad_account_id+"/adcreatives",
-            data=dict(name=adname+"_CR",object_story_spec=story,contextual_multi_ads={"enroll_status":"OPT_OUT"}))["id"]
-        step = "read_creative"
+        require(p["kind"] in ("sequential", "observe"), "action")
+        made.update(creative=p["media"], images=p["hashes"], groups=[], ads=[])
+        step = "check_creative"
         out["creative"] = creative()
-        target = dict(geo_locations={"countries":["TH"]},age_min=t["low"],age_max=t["high"],genders=[t["gender"]],
-                      targeting_automation={"advantage_audience":0},publisher_platforms=["facebook"],facebook_positions=["feed"])
-        overrides = dict(targeting=target,attribution_spec=[dict(event_type="CLICK_THROUGH",window_days=7),
-                                                          dict(event_type="VIEW_THROUGH",window_days=1)])
-        plan = SimpleNamespace(campaign_name=name, budget_daily_vnd=t["budget"], objective=t["objective"],
-             raw=dict(customer_lifecycle_strategy="ALL_AUDIENCES", campaign_payload_overrides={"spend_cap":t["cap"]},
-                      adset_payload_overrides=overrides))
-        step = "campaign"
-        live()
-        require(not matches("campaigns"), "duplicate")
-        made["campaign"] = c.create_campaign(plan)
-        out["campaign"] = check_campaign("PAUSED")
-        step = "group"
-        live()
-        made["start"] = int(time.time())+180
-        overrides.update(start_time=made["start"],end_time=made["start"]+48*3600)
-        made["group"] = c.create_web_adset(plan, made["campaign"], slot)
-        out["group"] = group()
-        check_group("PAUSED")
-        step = "ad"
-        live()
-        made["ad"] = c.create_web_ad(plan, slot, made["group"], made["creative"])
-        step = "validate"
-        tree()
-        check_campaign("PAUSED")
-        check_group("PAUSED")
-        check_ad("PAUSED")
-        creative()
-        require(time.time() < made["start"], "start")
-        step = "enable_ad"
-        status(made["ad"],"ACTIVE")
-        step = "enable_group"
-        status(made["group"],"ACTIVE")
-        step = "enable_campaign"
-        tree()
-        check_ad("ACTIVE")
-        check_group("ACTIVE")
-        check_campaign("PAUSED")
-        creative()
-        require(time.time() < made["start"], "start")
-        status(made["campaign"],"ACTIVE")
-        step = "readback"
-        report()
+        out["prior"] = prior()
+        observe = p["kind"] == "observe"
+        out.update(groups=[],ads=[])
+        labels = [slot.adset_name + " D" + str(i+1) for i in range(2)]
+        names = [adname.replace("|"+t["owner"], "|D"+str(i+1)+"|"+t["owner"]) for i in range(2)]
+
+        def switch(k):
+            live()
+            require(not observe and k in [made["campaign"], *made["groups"], *made["ads"]]
+                    and k not in (p["campaign"],p["group"],p["ad"]), "scope")
+            c.update_status(k, "ACTIVE")
+            out["changes"].append(k)
+            ack(k, "ACTIVE")
+
+        def campaign(state):
+            r = read(made["campaign"], "name,status,effective_status,objective,daily_budget,lifetime_budget,is_adset_budget_sharing_enabled")
+            out["campaign"] = r
+            require(r["name"] == name and r["status"] == state and r["objective"] == t["objective"]
+                    and not int(r.get("daily_budget") or 0) and not int(r.get("lifetime_budget") or 0)
+                    and not r.get("is_adset_budget_sharing_enabled"), "campaign")
+        def group(i, state):
+            x = read(made["groups"][i], "name,status,effective_status,campaign_id,lifetime_budget,daily_budget,"
+                     "targeting,optimization_goal,destination_type,promoted_object,start_time,end_time,attribution_spec")
+            if len(out["groups"])==i:
+                out["groups"].append(x)
+            else:
+                out["groups"][i]=x
+            require(x["name"]==labels[i] and x["status"]==state and x["campaign_id"]==made["campaign"]
+                    and x["optimization_goal"]=="OFFSITE_CONVERSIONS" and x["destination_type"] in ("UNDEFINED","WEBSITE")
+                    and x["promoted_object"]["pixel_id"]==p["pixel"]
+                    and x["promoted_object"]["custom_event_type"]=="PURCHASE", "optimization")
+            tr=x["targeting"]
+            require(tr["age_min"]==t["low"] and tr["age_max"]==t["high"] and tr["genders"]==[t["gender"]]
+                    and tr["geo_locations"]["countries"]==["TH"] and tr["publisher_platforms"]==["facebook"]
+                    and tr["facebook_positions"]==["feed"] and not tr.get("flexible_spec")
+                    and not tr.get("targeting_automation",{}).get("advantage_audience"), "audience")
+            if observe and i==0:
+                made["start"]=stamp(x["start_time"])
+            require(stamp(x["end_time"])==made["start"]+86400*(i+1)
+                    and stamp(x["start_time"])==made["start"]+86400*i
+                    and int(x["lifetime_budget"])==t["budget"] and not int(x.get("daily_budget") or 0), "limits")
+        def ad(i,state):
+            a=read(made["ads"][i],"status,effective_status,name,campaign_id,adset_id,creative{id}")
+            if len(out["ads"])==i:
+                out["ads"].append(a)
+            else:
+                out["ads"][i]=a
+            require(a["name"]==names[i] and a["status"]==state and a["adset_id"]==made["groups"][i]
+                    and a["campaign_id"]==made["campaign"] and a["creative"]["id"]==made["creative"],"ad")
+        def check(parent, state):
+            campaign(parent)
+            require_children(c,made["campaign"],"adsets",made["groups"])
+            for i in range(2):
+                group(i,state)
+                ad(i,state)
+                require_children(c,made["groups"][i],"ads",[made["ads"][i]])
+            require(sum(int(g["lifetime_budget"]) for g in out["groups"])==t["cap"],"total")
+            creative()
+        step="inventory"
+        found={k:matches(k) for k in ("campaigns","adsets","ads")}
+        out["found"]=found
+        if observe:
+            def exact(edge,label):
+                hits=[v for v in found[edge] if v["name"]==label]
+                require(len(hits)==1,"missing")
+                return hits[0]["id"]
+            made["campaign"]=exact("campaigns",name)
+            campaign("ACTIVE")
+            for i in range(2):
+                made["groups"].append(exact("adsets",labels[i]))
+                made["ads"].append(exact("ads",names[i]))
+        else:
+            require(not any(found.values()),"duplicate")
+            step="pixel"
+            c.settings.meta_pixel_id=os.environ["META_PIXEL_ID"].strip()
+            c.settings.meta_thailand_beneficiary_id=os.getenv("META_THAILAND_UNIVERSAL_BENEFICIARY_ID","").strip()
+            c.settings.meta_thailand_payer_id=os.getenv("META_THAILAND_UNIVERSAL_PAYER_ID","").strip()
+            require(c.settings.meta_pixel_id==p["pixel"] and c.ensure_pixel_can_access()["id"]==p["pixel"],"pixel")
+            c.ensure_ads_token_can_access_page()
+            target=dict(geo_locations={"countries":["TH"]},age_min=t["low"],age_max=t["high"],genders=[t["gender"]],
+                        targeting_automation={"advantage_audience":0},publisher_platforms=["facebook"],facebook_positions=["feed"])
+            step="new_campaign"
+            live()
+            draft=dict(name=name,objective="OUTCOME_SALES",status="PAUSED",buying_type="AUCTION",
+                       special_ad_categories=[],is_adset_budget_sharing_enabled=False)
+            made["campaign"]=c._request("POST","/"+c.ad_account_id+"/campaigns",data=draft)["id"]
+            step="read_campaign"
+            campaign("PAUSED")
+            made["start"]=(int(time.time())//60+4)*60
+            for i in range(2):
+                step="group_"+str(i)
+                live()
+                opts=dict(targeting=target,attribution_spec=[dict(event_type="CLICK_THROUGH",window_days=7),
+                          dict(event_type="VIEW_THROUGH",window_days=1)],bid_strategy="LOWEST_COST_WITHOUT_CAP",
+                          start_time=made["start"]+86400*i,end_time=made["start"]+86400*(i+1),lifetime_budget=t["budget"])
+                plan=SimpleNamespace(raw=dict(customer_lifecycle_strategy="ALL_AUDIENCES",adset_payload_overrides=opts))
+                slot=SimpleNamespace(adset_name=labels[i],ad_name=names[i],label=t["label"])
+                made["groups"].append(c.create_web_adset(plan,made["campaign"],slot))
+                group(i,"PAUSED")
+                step="ad_"+str(i)
+                live()
+                made["ads"].append(c.create_web_ad(plan,slot,made["groups"][i],made["creative"]))
+                ad(i,"PAUSED")
+            step="validate"
+            check("PAUSED","PAUSED")
+            require(time.time()<made["start"],"start")
+            step="enable_children"
+            for k in made["ads"]+made["groups"]:
+                switch(k)
+            step="enable_parent"
+            check("PAUSED","ACTIVE")
+            require(time.time()<made["start"],"start")
+            switch(made["campaign"])
+        step="verify"
+        check("ACTIVE","ACTIVE")
+        out.update(verified=True,checked=int(time.time()))
     except Exception as exc:
         out.update(stage=step, error=reason(exc))
         if type(exc) is ValueError and re.fullmatch("[a-z_]{2,30}",str(exc)):
@@ -563,9 +509,8 @@ def limited_job(c, p):
 def execute(p):
     if p.get("op") == "limited_ads":
         allowed = {
-            "56722266d6b64d327c97c99f224162ed2178f07d9b956c2e8284b7e7dc854575",
-            "19890c0fdb5db24a06f3c539b76a369916e3e5c6f76ea64244d083fca7c15352",
-            "46d83200998903651df869dbd62678e97d75e9c74964926bc7f7e908f4039853",
+            "70d25e9e1587bfbe97ca0f8aa56b0e75c9b7377ca70158e228fb82a6563eed99",
+            "8e2c2b1cd0512be2988c612efec60fe5ea7739ca8e4531699e837dddff792db7",
         }
         payload = json.dumps(p, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
         if hashlib.sha256(payload).hexdigest() not in allowed or time.time() >= p["expires"]:
