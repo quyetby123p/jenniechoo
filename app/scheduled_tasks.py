@@ -38,7 +38,7 @@ from app.media_storage_service import MediaStorageService
 from app.meta_ads_client import MetaAdsClient
 from app.models import MediaPerformanceCommand
 from app.pancake_pos_client import PancakePosClient
-from app.pancake_td_sync_service import PancakeToThaiDuongSyncService
+from app.pancake_td_sync_service import PancakeToThaiDuongSyncService, split_sync_message
 from app.reconcile_cod_service import ReconcileCodService
 from app.reconcile_cod_sheet_service import ReconcileCodSheetService
 from app.rollback_service import RollbackService
@@ -393,9 +393,8 @@ async def run_pancake_td_sync(
         report,
         trigger_label=trigger_label,
     )
-    if len(text) > 3800:
-        text = text[:3760] + "\n...\n(Đã rút gọn vì thông báo quá dài)"
-    await runtime.telegram.send_message(chat_id=notify_chat_id, text=text)
+    for part in split_sync_message(text):
+        await runtime.telegram.send_message(chat_id=notify_chat_id, text=part)
 
 
 async def run_bot3_daily_checkin(runtime: AssistantScheduledRuntime, *, slot: str, run_date: date | None) -> None:

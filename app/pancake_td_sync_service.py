@@ -23,6 +23,34 @@ from app.thai_duong_cod_client import ThaiDuongCodClient
 from app.utils import dump_json, load_json, now_utc_iso
 
 
+_SYNC_CODE_PREFIX = "Mã đơn đã đồng bộ: "
+
+
+def split_sync_message(text: str) -> list[str]:
+    """Keep the summary once and split long Telegram lists between whole order codes."""
+    limit = 3800
+    if len(text) <= limit:
+        return [text]
+    header, prefix, remainder = text.partition(_SYNC_CODE_PREFIX)
+    codes, newline, footer = remainder.partition("\n")
+    if not prefix:
+        return [text[i:i + limit] for i in range(0, len(text), limit)]
+    # Leave room for the final skipped/error counts so they never get a separate alert.
+    budget = limit - len(newline) - len(footer)
+    parts: list[str] = []
+    current = header + prefix
+    separator = ""
+    for code in codes.split(", "):
+        if len(current) + len(separator) + len(code) > budget:
+            parts.append(current)
+            current = prefix
+            separator = ""
+        current += separator + code
+        separator = ", "
+    parts.append(current + newline + footer)
+    return parts
+
+
 class PancakeToThaiDuongSyncService:
     def __init__(
         self,
@@ -347,6 +375,7 @@ class PancakeToThaiDuongSyncService:
 
             order_id = self._extract_order_id(order, cfg)
             order_code = self._extract_order_code(order, cfg)
+            listed_code = self._notification_order_code(order.get("custom_id"), order_code, order.get("display_id"))
             order_created_ts = self._extract_order_created_ts(order, cfg)
             if order_created_ts > max_seen_ts:
                 max_seen_ts = order_created_ts
@@ -648,8 +677,12 @@ class PancakeToThaiDuongSyncService:
             )
             summary["created"] += 1
             summary["created_order_ids"].append(order_id)
-            if order_code:
-                summary["created_order_codes"].append(order_code)
+            # Resolve each label here while its Pancake ID is unambiguous.
+            summary["created_order_codes"].append(
+                self._notification_order_code(
+                    order.get("custom_id"), listed_code, order_code, order.get("display_id"), order_id
+                )
+            )
             order_uid_paths = list(dict.fromkeys(
                 self._resolve_print_note_sync_cfg(cfg).get("order_uid_paths", [])
                 + self._resolve_sale_status_sync_cfg(cfg).get("order_uid_paths", [])
@@ -827,6 +860,22 @@ class PancakeToThaiDuongSyncService:
             manual_order_code=normalized_order_code,
         )
 
+    @staticmethod
+    def _notification_order_code(*candidates: Any) -> str:
+        fallback = ""
+        for value in candidates:
+            if isinstance(value, bool) or not isinstance(value, (str, int)):
+                continue
+            code = str(value).strip()
+            if code.casefold() in {"", "-", "none", "null"} or not code.isprintable() or len(code) > 256:
+                continue
+            # JC can expose the public order number as id while display_id is numeric.
+            if re.fullmatch(r"JCT\d+|JC\d{6}-\d{6}", code, re.I):
+                return code
+            if not fallback:
+                fallback = code
+        return fallback
+
     def build_message(self, report: dict[str, Any], trigger_label: str = "") -> str:
         ok = bool(report.get("ok")) and self._to_int(report.get("failed")) == 0
         lines = [
@@ -834,12 +883,18 @@ class PancakeToThaiDuongSyncService:
             "Pancake → Thái Dương",
             f"Đơn đã tạo: {self._to_int(report.get('created')):,}",
         ]
-        codes = report.get("created_order_codes", [])
-        if isinstance(codes, list):
-            normalized_codes = [str(code).strip() for code in codes if str(code).strip()]
-        else:
-            normalized_codes = []
-        lines.append(f"Mã đơn đã đồng bộ: {', '.join(normalized_codes[:20]) or '-'}")
+        codes = report.get("created_order_codes")
+        ids = report.get("created_order_ids")
+        codes = codes if isinstance(codes, list) else []
+        ids = ids if isinstance(ids, list) else []
+        # Older reports omitted entries without a code, so positions can differ.
+        if len(codes) < len(ids):
+            codes = ids
+        labels = [
+            self._notification_order_code(code, ids[i] if i < len(ids) else None)
+            for i, code in enumerate(codes)
+        ]
+        lines.append(_SYNC_CODE_PREFIX + (", ".join(filter(None, labels)) or "-"))
         skipped_before_cursor = self._to_int(
             report.get("skipped_before_cursor"),
             fallback=self._to_int(report.get("skipped_local_duplicate")),

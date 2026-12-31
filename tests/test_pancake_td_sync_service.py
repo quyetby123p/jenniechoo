@@ -811,6 +811,47 @@ def test_sync_reports_thai_duong_order_link_when_created(tmp_path: Path) -> None
     assert expected_link not in message
 
 
+def test_sync_keeps_one_pancake_code_per_created_order(tmp_path: Path) -> None:
+    settings = _dummy_settings(tmp_path)
+    _write_basic_sync_config(settings)
+    cfg = load_json(settings.pancake_td_sync_config_path)
+    cfg["pancake"]["order_code_paths"] = ["custom_id", "display_id", "code"]
+    dump_json(settings.pancake_td_sync_config_path, cfg)
+    orders = [
+        {"id": 101, "system_id": 99999999999999},
+        {"id": 102, "custom_id": "JC240501-120000"},
+        {"id": 103, "custom_id": "-", "display_id": "JCT103"},
+        {"id": 104},
+        {"id": "JCT105", "display_id": 105},
+        {"id": "JCT106", "system_id": 99999999999998},
+        {"id": "JCT107"},
+    ]
+    for index, order in enumerate(orders):
+        order.update(
+            inserted_at_timestamp=1_714_000_004 + index,
+            payment_method="cod",
+            total_price=250000,
+            items=[{"quantity": 1, "variation_info": {"sku": "SP-01", "color": "kem", "retail_price": 250000}}],
+        )
+    pancake = FakePancakeClient(
+        orders,
+        details={"102": {"custom_id": "", "display_id": 102}, "104": {"custom_id": "JCT104"}},
+    )
+    thai_duong = FakeThaiDuongClient(
+        existing_refs={"JCT107"},
+        product_rows=[{"id": 101, "sku": "SP01", "color": "trắng", "name": "Ao thun TD"}],
+    )
+    service = PancakeToThaiDuongSyncService(settings, logging.getLogger("test"), pancake, thai_duong)
+
+    report = service.sync_once()
+
+    assert report["created"] == 6
+    assert report["skipped_remote_duplicate"] == 1
+    expected = ["101", "JC240501-120000", "JCT103", "JCT104", "JCT105", "JCT106"]
+    assert report["created_order_codes"] == expected
+    assert service.build_message(report).splitlines()[3] == "Mã đơn đã đồng bộ: " + ", ".join(expected)
+
+
 def test_sync_pancake_cancelled_order_moves_thai_duong_to_draft_then_cancel(tmp_path: Path) -> None:
     settings = _dummy_settings(tmp_path)
     _write_basic_sync_config(settings)

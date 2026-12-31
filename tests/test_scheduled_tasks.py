@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 from datetime import date
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+from app.pancake_td_sync_service import PancakeToThaiDuongSyncService
 from app.scheduled_tasks import (
     build_parser,
     run_bot3_task_weekly_summary,
     run_media_performance,
+    run_pancake_td_sync,
     run_token_health,
     run_work_progress_report,
 )
@@ -33,6 +36,35 @@ def test_scheduled_parser_accepts_work_progress_weekly_date() -> None:
 
     assert args.task == "work-progress-weekly"
     assert args.date == "2026-06-06"
+
+
+def test_pancake_sync_sends_all_created_codes_even_in_long_batches() -> None:
+    sent: list[str] = []
+
+    async def send_message(*, chat_id: int, text: str) -> None:
+        assert chat_id == 123
+        sent.append(text)
+
+    service = PancakeToThaiDuongSyncService.__new__(PancakeToThaiDuongSyncService)
+    runtime = SimpleNamespace(
+        settings=SimpleNamespace(pancake_td_sync_enabled=True, pancake_td_sync_notify_chat_id=123, profile_name="main"),
+        bot=SimpleNamespace(pancake_td_sync=service),
+        telegram=SimpleNamespace(send_message=send_message),
+    )
+    for size in (1, 3, 30, 500):
+        sent.clear()
+        ids = [f"JCT{n}" for n in range(101, 101 + size)]
+        service.sync_once = Mock(return_value={
+            "ok": True, "created": size, "notify": True, "created_order_ids": ids, "created_order_codes": [],
+            "processed_order_ids": ["JCT999"], "created_order_links": ["https://example.invalid/td"],
+        })
+        asyncio.run(run_pancake_td_sync(runtime, max_batch=size, notify="auto"))
+        prefix = "Mã đơn đã đồng bộ: "
+        assert len(sent) == (2 if size == 500 else 1)
+        assert all(len(part) <= 3800 for part in sent)
+        assert sent[0].splitlines()[2] == f"Đơn đã tạo: {size}"
+        labels = [line.removeprefix(prefix) for part in sent for line in part.splitlines() if line.startswith(prefix)]
+        assert ", ".join(labels) == ", ".join(ids)
 
 
 def test_run_media_performance_sends_to_private_user_not_group_notify() -> None:
