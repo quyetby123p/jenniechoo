@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import logging
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -1997,6 +1998,64 @@ def test_no_unverified_refund_instruction(tmp_path: Path, case: str) -> None:
         assert td.create_calls[0]["cod"] == -135  # normal COD already follows money_to_collect
     else:
         assert td.create_calls[0]["cod"] >= 0
+
+
+def _confirmed_refund_case(tmp_path: Path):
+    service, td, order = _refund_case(tmp_path)
+    order["note_print"] = "TEST_20260601_1"
+    row = {
+        "id": "td_test", "orderUID": order["note_print"], "pancakeOrderId": order["id"],
+        "orderStatus": "SALE_CONFIRM", "paymentType": "COD", "cod": 0, "codTransferred": 0,
+        "note": "Ghi chú của sale", "products": [{"sku": "THA356-JC-A-777-Kem-L", "quantity": 1}],
+    }
+    td.lookup_rows_by_reference[order["id"]] = [row]
+    return service, td, order, row
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_confirmed_exchange_only_corrects_linked_zero_cod_once(tmp_path: Path, denied: bool) -> None:
+    service, td, order, row = _confirmed_refund_case(tmp_path)
+    cfg = load_json(service.settings.pancake_td_sync_config_path)
+    cfg["thai_duong"]["payment_sync"]["include_products"] = True
+    dump_json(service.settings.pancake_td_sync_config_path, cfg)
+    if denied:
+        td.field_update_error = RuntimeError("You do not have permission to update order")
+    with patch.object(td, "update_order_fields_for_sync", wraps=td.update_order_fields_for_sync) as update:
+        result = service.sync_once()
+        service.sync_once()
+        assert update.call_count == 1
+        assert update.call_args.kwargs["order_id"] == "td_test"
+        assert update.call_args.kwargs["payload"] == {
+            "cod": -135, "note": "Hoàn khách 135 THB (đơn đổi Pancake) | Ghi chú của sale",
+            "products": row["products"],
+        }
+    assert result["payment_synced"] == int(not denied)
+    assert row["cod"] == (0 if denied else -135)
+    assert row["orderStatus"] == "SALE_CONFIRM" and not td.status_update_calls and not td.create_calls
+
+
+@pytest.mark.parametrize("change", [
+    {"cod": -135}, {"cod": -130}, {"cod": 25}, {"cod": None}, {"codTransferred": 10},
+    {"paymentType": "TRANSFER"}, {"isLocked": True}, {"canEdit": False}, {"trackingCode": "sent"},
+    {"orderUID": "OTHER"}, {"pancakeOrderId": "OTHER", "note": "JCT101"}, {"orderStatus": "CANCEL"},
+    {"note": "Đã hoàn tiền cho khách"},
+])
+def test_confirmed_exchange_respects_manual_edits_and_locks(tmp_path: Path, change: dict) -> None:
+    service, td, order, row = _confirmed_refund_case(tmp_path)
+    row.update(change)
+    service.sync_once()
+    assert not td.field_update_calls and not td.status_update_calls and not td.create_calls
+
+
+@pytest.mark.parametrize("change", [
+    {"note_print": ""}, {"print_note": "OTHER"}, {"transfer_money": 100}, {"transfer_money": None},
+    {"money_to_collect": None}, {"cod": 0}, {"is_refunded": True}, {"currency": "VND"},
+])
+def test_confirmed_exchange_requires_verified_source(tmp_path: Path, change: dict) -> None:
+    service, td, order, row = _confirmed_refund_case(tmp_path)
+    order.update(change)
+    service.sync_once()
+    assert row["cod"] == 0 and not td.field_update_calls and not td.status_update_calls and not td.create_calls
 
 
 def test_jc_exchange_repairs_zero_cod_even_with_existing_note(tmp_path: Path) -> None:
