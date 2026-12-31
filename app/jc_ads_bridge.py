@@ -425,67 +425,90 @@ def album_draft(c,p):
             if re.search(r"(?i)https?://|access.token|bearer|[\w-]{40,}",clean):
                 return "invalid"
             return clean
-        original=row["message"]
-        split=re.sub(r'([.!?])\s+(?=\S)',r'\1\n\n',original,count=1)
-        if split==original:
-            split=re.sub(r'\n{2,}',r'\n',original,count=1)
-        require(split!=original and " ".join(split.split())==" ".join(original.split()),"copy")
-        asset=dict(bodies=[{"text":original},{"text":split}],optimization_type="DEGREES_OF_FREEDOM")
-        cta={"type":"MESSAGE_PAGE","value":{"app_destination":"MESSENGER"}}
-        buttons={"call_to_actions":[cta],"optimization_type":"DOF_MESSAGING_DESTINATION"}
-        options=[
-          ("existing_album",{"asset_feed_spec":asset,"call_to_action":cta}),
-          ("existing_album_messenger",{"asset_feed_spec":buttons}),
-          ("existing_album_native",{"asset_feed_spec":asset,"call_to_action_type":"MESSAGE_PAGE"})
-        ]
-        path="/"+c.ad_account_id+"/adcreatives"
-        for label,config in options:
-            live()
-            stage="creative_preflight"
-            body=dict(name=creative_name,object_story_id=story,page_welcome_message=welcome,**config)
-            if label!="existing_album_messenger" and c.settings.meta_instagram_user_id:
-                body["instagram_user_id"]=c.settings.meta_instagram_user_id
-            step={"mode":label}
-            checks["variants"].append(step)
-            try:
-                answer=c._request("POST",path,data=dict(body,execution_options=["validate_only"]),
-                    access_token=c._get_creative_access_token())
-            except MetaApiError as exc:
-                step["validation"]=detail(exc)
-                if not re.search(r"\bcode=100\b",str(exc)):raise
-                continue
-            if answer.get("id"):
-                created["creative"]=answer["id"]
-                break
-            require(answer.get("success") is True, "no_validation")
-            step["validation"]=True
-            stage="create_creative"
-            live()
-            try:
-                created["creative"]=c._request("POST",path,data=body,
-                            access_token=c._get_creative_access_token())["id"]
-                break
-            except MetaApiError as exc:
-                step["rejected"]=detail(exc)
-                if not re.search(r"\bcode=100\b",str(exc)):raise
-        require(created.get("creative"),"creative")
-        stage="verify_creative"
-        verify_creative()
         stage="create_group"
         live()
+        verify_campaign()
+        require_children(c,created["campaign"],"adsets",[])
         created["group"]=c._request("POST","/"+c.ad_account_id+"/adsets",
                                data=dict(group_data,campaign_id=created["campaign"]))["id"]
         stage="verify_group"
         verify_group()
-        stage="create_ad"
-        live()
-        created["ad"]=c.create_ad(plan,slot,created["group"],created["creative"],destination_type_override="MESSENGER")
+        require_children(c,created["group"],"ads",[])
+        cta={"type":"MESSAGE_PAGE","value":{"app_destination":"MESSENGER"}}
+        messenger={"ad_formats":["AUTOMATIC_FORMAT"],"call_to_actions":[cta],
+                    "optimization_type":"DOF_MESSAGING_DESTINATION"}
+        options=[
+          ("post",{"call_to_action":cta}),
+          ("destination",{"asset_feed_spec":messenger}),
+          ("post_link",{"call_to_action":{"type":"MESSAGE_PAGE","value":{
+                   "app_destination":"MESSENGER","link":"https://m.me/"+page}}})
+        ]
+        path="/"+c.ad_account_id+"/ads"
+        def empty():
+            verify_campaign()
+            require_children(c,created["campaign"],"adsets",[created["group"]])
+            require_children(c,created["group"],"ads",[])
+        original_error=c._extract_error_message
+        def report(raw):
+            try:
+                err=json.loads(raw)["error"]
+                fields=(err.get("error_data") or {}).get("blame_field_specs") or []
+                step["fields"]=[k for field in fields[:5] for k in field if isinstance(k,str)
+                                 and re.fullmatch("[a-z_]{1,36}",k)]
+                step["transient"]=bool(err.get("is_transient"))
+                for k in ("message","error_user_title"):
+                    msg=str(err.get(k) or "")[:150]
+                    if not re.search(r"(?i)https?://|access.token|bearer|[\w-]{36,}|\d{8,}",msg):
+                        step[k]=msg
+            except Exception:
+                pass
+            return original_error(raw)
+        c._extract_error_message=report
+        for label, config in options:
+            live()
+            stage="validate_ad"
+            creative=dict(name=creative_name,object_story_id=story,page_welcome_message=welcome,**config)
+            if label=="post" and c.settings.meta_instagram_user_id:
+                creative["instagram_user_id"]=c.settings.meta_instagram_user_id
+            body=dict(name=slot.ad_name,adset_id=created["group"],status="PAUSED",creative=creative)
+            step={"mode":label}
+            checks["variants"].append(step)
+            try:
+                answer=c._request("POST",path,data=dict(body,execution_options=["validate_only"]))
+            except MetaApiError as exc:
+                step["validation"]=detail(exc)
+                if not re.search(r"\bcode=100\b",str(exc)) or step.get("transient"):raise
+                continue
+            if answer.get("id"):
+                created["ad"]=answer["id"]
+                break
+            require(answer.get("success") is True, "no_validation")
+            step["validation"]=True
+            stage="create_ad"
+            empty()
+            live()
+            try:
+                created["ad"]=c._request("POST",path,data=body)["id"]
+                break
+            except MetaApiError as exc:
+                step["rejected"]=detail(exc)
+                if not re.search(r"\bcode=100\b",str(exc)) or step.get("transient"):raise
+                empty()
+                prior=c._request("GET","/"+c.ad_account_id+"/adcreatives",params=dict(
+                        fields="id,name,object_story_id,effective_object_story_id",limit=80))
+                require(not any(v.get("name")==creative_name or story in
+                      (v.get("object_story_id"),v.get("effective_object_story_id")) for v in prior["data"]),
+                      "creative_exists")
+        require(created.get("ad"),"ad")
         stage="verify_ad"
         ad=read_node(c,created["ad"],"name,account_id,campaign_id,adset_id,status,creative{id}")
+        created["creative"]=ad["creative"]["id"]
         require(ad["account_id"]==c.settings.meta_ad_account_id and ad["campaign_id"]==created["campaign"]
                 and ad["status"]=="PAUSED" and ad["adset_id"]==created["group"] and ad["name"]==p["ad_name"]
                 and ad["creative"]["id"]==created["creative"],stage)
         checks["ad"]=ad["status"]
+        stage="verify_creative"
+        verify_creative()
         stage="readback"
         verify_campaign()
         verify_group()
@@ -510,7 +533,7 @@ def album_draft(c,p):
 def execute(p):
     if p.get("op")=="album_paused":
         payload=json.dumps(p,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()
-        if hashlib.sha256(payload).hexdigest()!="0c1c36bc462c0a34d866cc003d7dd9c30a860a9f4e127d0133392b5655495390" or p["expires"]<=time.time():
+        if hashlib.sha256(payload).hexdigest()!="3daf8ca7152ce3686b3ab0a919f71e14571f2c178d00bce9d7f33280cb36afcd" or p["expires"]<=time.time():
             raise ValueError("Denied")
         return album_draft(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
