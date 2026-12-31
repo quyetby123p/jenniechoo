@@ -411,6 +411,13 @@ def album_draft(c,p):
             require(prior.get("name")!=creative_name and story not in
                     (prior.get("object_story_id"),prior.get("effective_object_story_id")),"creative_exists")
         checks["variants"]=[]
+        try:
+            eligibility=c._request("GET","/"+story,params=dict(fields="id,is_published,is_eligible_for_promotion"),
+                                   access_token=c.settings.meta_page_access_token or None)
+        except MetaApiError:
+            eligibility={}
+        checks["eligible"]=eligibility.get("is_eligible_for_promotion")
+        require(checks["eligible"] is not False and eligibility.get("is_published") is not False,"eligibility")
         def detail(ex):
             if not re.match(r"Meta API loi \(400\):",str(ex)):
                 raise ex
@@ -418,20 +425,25 @@ def album_draft(c,p):
             if re.search(r"(?i)https?://|access.token|bearer|[\w-]{40,}",clean):
                 return "invalid"
             return clean
-        asset=dict(bodies=[{"text":row["message"]}],optimization_type="DEGREES_OF_FREEDOM")
+        original=row["message"]
+        split=re.sub(r'([.!?])\s+(?=\S)',r'\1\n\n',original,count=1)
+        if split==original:
+            split=re.sub(r'\n{2,}',r'\n',original,count=1)
+        require(split!=original and " ".join(split.split())==" ".join(original.split()),"copy")
+        asset=dict(bodies=[{"text":original},{"text":split}],optimization_type="DEGREES_OF_FREEDOM")
         cta={"type":"MESSAGE_PAGE","value":{"app_destination":"MESSENGER"}}
-        direct={"type":"MESSAGE_PAGE","value":{"link":"https://m.me/"+page}}
+        buttons={"call_to_actions":[cta],"optimization_type":"DOF_MESSAGING_DESTINATION"}
         options=[
-          ("album",{"asset_feed_spec":asset,"call_to_action":cta}),
-          ("messenger_link",{"call_to_action":direct}),
-          ("message_button",{"asset_feed_spec":asset,"call_to_action":{"type":"MESSAGE_PAGE"}})
+          ("existing_album",{"asset_feed_spec":asset,"call_to_action":cta}),
+          ("existing_album_messenger",{"asset_feed_spec":buttons}),
+          ("existing_album_native",{"asset_feed_spec":asset,"call_to_action_type":"MESSAGE_PAGE"})
         ]
         path="/"+c.ad_account_id+"/adcreatives"
         for label,config in options:
             live()
             stage="creative_preflight"
             body=dict(name=creative_name,object_story_id=story,page_welcome_message=welcome,**config)
-            if label!="messenger_link" and c.settings.meta_instagram_user_id:
+            if label!="existing_album_messenger" and c.settings.meta_instagram_user_id:
                 body["instagram_user_id"]=c.settings.meta_instagram_user_id
             step={"mode":label}
             checks["variants"].append(step)
@@ -498,7 +510,7 @@ def album_draft(c,p):
 def execute(p):
     if p.get("op")=="album_paused":
         payload=json.dumps(p,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()
-        if hashlib.sha256(payload).hexdigest()!="61a6b1edb4475cb856fcb214759fe9da87f10d7b7f9f37c6b219b511dd5e2377" or p["expires"]<=time.time():
+        if hashlib.sha256(payload).hexdigest()!="0c1c36bc462c0a34d866cc003d7dd9c30a860a9f4e127d0133392b5655495390" or p["expires"]<=time.time():
             raise ValueError("Denied")
         return album_draft(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
