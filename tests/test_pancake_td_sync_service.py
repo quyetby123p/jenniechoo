@@ -1042,6 +1042,119 @@ def test_sku_mapping_keeps_style_descriptor_and_embedded_size(tmp_path: Path) ->
     ]
 
 
+def _jc_size_case(tmp_path: Path, sizes: tuple[str, ...] = ("L", "S")):
+    settings = _dummy_settings(tmp_path, pancake_shop_id=407330767)
+    _write_basic_sync_config(settings)
+    _enable_order_content_sync(settings)
+    cfg = load_json(settings.pancake_td_sync_config_path)
+    production = load_json(Path(__file__).resolve().parents[1] / "config/pancake_td_sync.json")
+    cfg["pancake"].update(production["pancake"])
+    cfg["thai_duong"]["product_mapping"] = production["thai_duong"]["product_mapping"]
+    dump_json(settings.pancake_td_sync_config_path, cfg)
+    info = {
+        "display_id": "JC-AD-777AODAIXANHS",
+        "product_display_id": "JC-AD-777",
+        "name": "JCAD777",
+        "fields": [
+            {"name": "MÀU", "value": "ÁO DÀI XANH", "keyValue": "AO DAI XANH"},
+            {"name": "SIZE", "value": "S", "keyValue": "S"},
+        ],
+    }
+    order = {
+        "id": "JCT101",
+        "inserted_at_timestamp": 1_714_000_900,
+        "total_price": 250000,
+        "payment_method": "cod",
+        "items": [{"quantity": 1, "variation_info": info}],
+    }
+    td = FakeThaiDuongClient(product_rows=[
+        {"id": i, "sku": f"THA356-JC-AD-777-Xanh-{size}"} for i, size in enumerate(sizes, 1)
+    ])
+    service = PancakeToThaiDuongSyncService(settings, logging.getLogger("test"), FakePancakeClient([order]), td)
+    return service, td, order, info
+
+
+@pytest.mark.parametrize("sizes", [("L", "S"), ("S", "L")])
+def test_jc_size_from_fields_beats_catalog_order(tmp_path: Path, sizes: tuple[str, ...]) -> None:
+    service, td, _, _ = _jc_size_case(tmp_path, sizes)
+    assert service.sync_once()["created"] == 1
+    assert td.create_calls[0]["products"] == [{"sku": "THA356-JC-AD-777-Xanh-S", "quantity": 1}]
+
+
+@pytest.mark.parametrize(
+    "reason", ["missing", "unknown", "no_source", "conflict", "wrong_color", "mixed", "td_conflict", "tie"]
+)
+def test_jc_unverified_size_never_creates_or_confirms(tmp_path: Path, reason: str) -> None:
+    service, td, order, info = _jc_size_case(tmp_path, ("L",) if reason == "missing" else ("L", "S"))
+    if reason == "unknown":
+        td.product_rows[1]["sku"] = "THA356-JC-AD-777-Xanh"
+    elif reason == "no_source":
+        info["fields"].pop()
+        info["display_id"] = "JC-AD-777"
+    elif reason == "conflict":
+        info["custom_id"] = "JC-AD-777-XANH-L"
+    elif reason == "wrong_color":
+        td.product_rows[1]["sku"] = "THA356-JC-AD-777-Đen-S"
+    elif reason == "td_conflict":
+        td.product_rows[1]["size"] = "L"
+    elif reason == "tie":
+        td.product_rows.append({"id": 3, "sku": "THA356-JC-AD-777-Xanh-B-S"})
+    elif reason == "mixed":
+        order["items"].append({"quantity": 1, "variation_info": {"sku": "JC-AD-777-Xanh-XL"}})
+    report = service.sync_once()
+    assert report["created"] == 0 and report["skipped_unmapped"] == 1
+    assert not td.create_calls and not td.status_update_calls
+
+
+@pytest.mark.parametrize("size", ["XS", "S", "M", "L", "XL", "XXL", "S/M", "L/XL", "FreeSize"])
+def test_jc_size_reads_fields_when_code_has_no_size(tmp_path: Path, size: str) -> None:
+    service, td, _, info = _jc_size_case(tmp_path, ("XXXL", size))
+    info["display_id"] = "JC-AD-777"
+    info["fields"][1] = {"name": "Kích thước", "keyValue": size.lower()}
+    assert service.sync_once()["created"] == 1
+    assert td.create_calls[0]["products"][0]["sku"] == f"THA356-JC-AD-777-Xanh-{size}"
+
+
+def test_jc_size_rejects_contradictory_compact_code(tmp_path: Path) -> None:
+    service, td, _, info = _jc_size_case(tmp_path)
+    info["display_id"] = "JC-AD-777AODAIXANHL"
+    assert service.sync_once()["skipped_unmapped"] == 1
+    assert not td.create_calls
+
+
+def test_jc_size_never_confirms_failed_manual_product_update(tmp_path: Path) -> None:
+    service, td, order, _ = _jc_size_case(tmp_path, ("L",))
+    td.lookup_rows_by_reference[order["id"]] = [{
+        "id": "td_test", "pancakeOrderId": order["id"], "orderStatus": "DRAFT",
+        "paymentType": "COD", "cod": 2500, "codTransferred": 0,
+        "products": [{"sku": "THA356-JC-AD-777-Xanh-L", "quantity": 1}],
+    }]
+    first = service.sync_order_code_manual(order["id"])
+    assert first["products_failed"] == 1
+    assert service.sync_order_code_manual(order["id"])["products_failed"] == 0
+    assert not td.field_update_calls and not td.status_update_calls and not td.create_calls
+
+
+@pytest.mark.parametrize("status", ["DRAFT", "SALE_CONFIRM"])
+def test_jc_size_sync_corrects_only_unlocked_products(tmp_path: Path, status: str) -> None:
+    service, td, order, _ = _jc_size_case(tmp_path)
+    row = {
+        "id": "td_test", "pancakeOrderId": order["id"], "orderStatus": status,
+        "paymentType": "COD", "cod": 2500, "codTransferred": 0,
+        "products": [{"sku": "THA356-JC-AD-777-Xanh-L", "quantity": 1}],
+    }
+    td.lookup_rows_by_reference[order["id"]] = [row]
+    report = service.sync_once()
+    assert not td.create_calls and not td.status_update_calls
+    if status == "SALE_CONFIRM":
+        assert report["products_synced"] == 0 and not td.field_update_calls
+        return
+    assert report["products_synced"] == 1
+    assert td.field_update_calls[0]["payload"] == {
+        "products": [{"sku": "THA356-JC-AD-777-Xanh-S", "quantity": 1}]
+    }
+
+
 def test_accessory_product_id_is_used_without_losing_other_item_size(tmp_path: Path) -> None:
     settings = _dummy_settings(tmp_path)
     _write_basic_sync_config(settings)
