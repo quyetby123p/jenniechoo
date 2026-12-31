@@ -996,6 +996,39 @@ class PancakeToThaiDuongSyncService:
         if errors_after > errors_before:
             summary["failed"] += 1
 
+    def _can_correct_confirmed_refund(
+        self, order: dict[str, Any], order_id: str, payment: dict[str, Any], row: dict[str, Any],
+    ) -> bool:
+        # SALE_CONFIRM is a workflow state. For a verified exchange only, let
+        # the normal update endpoint enforce its permissions without changing status.
+        if not payment.get("refund_note") or payment["cod_amount"] >= 0 or payment["deposit_amount"] != 0:
+            return False
+        if row.get("orderStatus") != "SALE_CONFIRM" or row.get("paymentType") != "COD":
+            return False
+        if not row.get("id") or str(row.get("pancakeOrderId") or "").strip() != order_id:
+            return False
+        if str(order.get("id") or "").strip() != order_id:
+            return False
+        uid = str(row.get("orderUID") or "").strip()
+        links = {str(v).strip() for v in self._extract_values(order, ["note_print", "print_note"]) if v}
+        if not uid or links != {uid}:
+            return False
+        if any(self._has_meaningful_value(row.get(key)) for key in (
+            "isLocked", "locked", "trackingCode", "trackingNumber", "shippingCode", "shippedAt", "isRefunded",
+        )):
+            return False
+        if any(key in row and row[key] is not True for key in ("canEdit", "canUpdate")):
+            return False
+        # Never replace a manual non-zero value or infer a refund from missing data.
+        try:
+            return (
+                Decimal(str(order.get("money_to_collect"))) == Decimal(str(order.get("cod"))) < 0
+                and Decimal(str(order.get("transfer_money"))) == 0
+                and Decimal(str(row.get("cod"))) == Decimal(str(row.get("codTransferred"))) == 0
+            )
+        except InvalidOperation:
+            return False
+
     def _sync_existing_order_payment_if_changed(
         self,
         *,
@@ -1044,7 +1077,10 @@ class PancakeToThaiDuongSyncService:
             )
             return
 
-        if self._is_remote_order_locked_for_edit(first_row, cfg):
+        confirmed_refund = len(rows) == 1 and self._can_correct_confirmed_refund(
+            order, order_id, payment, first_row,
+        )
+        if self._is_remote_order_locked_for_edit(first_row, cfg) and not confirmed_refund:
             if post_create and payment.get("refund_note"):
                 if (
                     str(first_row.get("pancakeOrderId") or "").strip() == order_id
@@ -1063,7 +1099,10 @@ class PancakeToThaiDuongSyncService:
             summary["payment_skipped"] = self._to_int(summary.get("payment_skipped")) + 1
             return
 
-        payload = self._build_payment_update_payload(payment=payment, cfg=cfg, payment_cfg=payment_cfg)
+        if confirmed_refund:
+            payload = {"cod": payment["cod_amount"]}
+        else:
+            payload = self._build_payment_update_payload(payment=payment, cfg=cfg, payment_cfg=payment_cfg)
         if not payload:
             self._record_payment_sync_error(
                 order_id=order_id,
