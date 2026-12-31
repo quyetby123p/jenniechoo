@@ -150,7 +150,28 @@ def add_stats(c, page, token, since, now, out):
         return
     if collect("split",SPLIT) in stop:
         return
-    collect("viewers",VIEWERS)
+    if collect("viewers",VIEWERS) in stop:
+        return
+    # The posts edge can silently omit expanded insights. Try only validated
+    # story IDs, with the same credential and a bounded read budget.
+    if not any(item["views"] is not None for item in out["posts"]):
+        empty = 0
+        for item in out["posts"][:20]:
+            try:
+                metric = c._request("GET", "/" + item["story"] + "/insights",
+                                    params={"metric":"post_media_view","period":"lifetime"},
+                                    access_token=token or None)
+                row = normalize(dict(id=item["story"],created_time=item["published"],insights=metric),page)
+                item["views"] = row["views"]
+            except Exception as exc:
+                out["warnings"].append("post_views:"+error(exc))
+                break
+            if item["views"] is None:
+                empty += 1
+                if empty >= 2:
+                    break
+    if any(item["views"] is None for item in out["posts"]):
+        out["warnings"].append("views_incomplete")
     for item in out["posts"]:
         if None not in (item["organic"],item["paid"],item["views"]) and item["organic"]+item["paid"]!=item["views"]:
             item["organic"]=item["paid"]=None
