@@ -1921,6 +1921,106 @@ def test_sync_partial_transfer_keeps_total_cod_and_sets_deposit(tmp_path: Path) 
     assert payload["codTransferred"] == 10000
 
 
+def _refund_case(tmp_path: Path, shop: int = 407330767):
+    settings = _dummy_settings(tmp_path, pancake_shop_id=shop)
+    _write_basic_sync_config(settings)
+    cfg = load_json(settings.pancake_td_sync_config_path)
+    production = load_json(Path(__file__).resolve().parents[1] / "config/pancake_td_sync.json")
+    cfg["pancake"].update(production["pancake"])
+    cfg["thai_duong"]["payment_sync"] = {"enabled": True, "post_create_enabled": False, "include_products": False}
+    dump_json(settings.pancake_td_sync_config_path, cfg)
+    order = {
+        "id": "JCT101", "inserted_at_timestamp": 1_781_088_781, "payment_method": "cod",
+        "total_price": 200000, "exchange_payment": 213500, "transfer_money": 0,
+        "order_returned": {"order_to_returned": {"cod": 400000}},
+        "money_to_collect": -13500, "cod": -13500,
+        "note": "Giao buổi chiều",
+        "items": [{"quantity": 1, "variation_info": {"sku": "JC-A-777-KEM-L", "retail_price": 200000}}],
+    }
+    td = FakeThaiDuongClient(product_rows=[{"id": 1, "sku": "THA356-JC-A-777-Kem-L"}])
+    service = PancakeToThaiDuongSyncService(settings, logging.getLogger("test"), FakePancakeClient([order]), td)
+    return service, td, order
+
+
+@pytest.mark.parametrize(("due", "amount"), [(-13500, "135"), (-12525, "125.25"), (-70, "0.70")])
+def test_jc_negative_exchange_keeps_zero_cod_and_notes_refund(tmp_path: Path, due: int, amount: str) -> None:
+    service, td, order = _refund_case(tmp_path)
+    order["money_to_collect"] = order["cod"] = due
+    assert service.sync_once()["created"] == 1
+    payload = td.create_calls[0]
+    assert payload["cod"] == payload["codTransferred"] == 0
+    assert payload["orderStatus"] == "SALE_CONFIRM"
+    assert payload["note"] == (
+        f"Hoàn khách {amount} THB (đơn đổi Pancake) | Pancake order JCT101 | Pancake ID: JCT101 | Ghi chú: Giao buổi chiều"
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["zero", "positive", "missing", "ordinary", "refunded", "other_shop", "currency", "conflict", "paid_note"]
+)
+def test_no_unverified_refund_instruction(tmp_path: Path, case: str) -> None:
+    service, td, order = _refund_case(tmp_path, shop=123 if case == "other_shop" else 407330767)
+    if case == "zero":
+        order["money_to_collect"] = 0
+    elif case == "positive":
+        order["cod"] = order["money_to_collect"] = 10000
+    elif case == "missing":
+        del order["money_to_collect"], order["cod"]
+    elif case == "ordinary":
+        del order["order_returned"], order["exchange_payment"]
+    elif case == "refunded":
+        order["is_refunded"] = True
+    elif case == "currency":
+        order["currency"] = "VND"
+    elif case == "conflict":
+        order["cod"] = 10000
+    elif case == "paid_note":
+        order["note"] = "Đã hoàn tiền cho khách"
+    assert service.sync_once()["created"] == 1
+    assert "Hoàn khách" not in td.create_calls[0]["note"]
+
+
+def test_jc_exchange_refund_note_tracks_changes_without_touching_sale_notes(tmp_path: Path) -> None:
+    service, td, order = _refund_case(tmp_path)
+    row = {
+        "id": "td_test", "pancakeOrderId": order["id"], "orderStatus": "DRAFT",
+        "paymentType": "COD", "cod": 0, "codTransferred": 0, "note": "Ghi chú của sale | Giữ nguyên",
+    }
+    td.lookup_rows_by_reference[order["id"]] = [row]
+    original = row["note"]
+    del order["money_to_collect"]
+    for due, expected in [(-13500, "135"), (-9950, "99.50"), (0, "")]:
+        order["cod"] = due
+        service.sync_once()
+        prefix = f"Hoàn khách {expected} THB (đơn đổi Pancake) | " if expected else ""
+        assert td.field_update_calls[-1]["payload"] == {"note": prefix + original}
+        row["note"] = prefix + original
+        service.sync_once()
+    assert len(td.field_update_calls) == 3
+    assert not td.status_update_calls and not td.create_calls
+
+
+@pytest.mark.parametrize("case", ["locked", "ambiguous", "already_noted", "unknown_note"])
+def test_exchange_refund_does_not_blindly_overwrite_a_remote_order(tmp_path: Path, case: str) -> None:
+    service, td, order = _refund_case(tmp_path)
+    row = {
+        "id": "td_test", "pancakeOrderId": order["id"], "orderStatus": "DRAFT",
+        "paymentType": "COD", "cod": 0, "codTransferred": 0, "note": "Ghi chú của sale",
+    }
+    rows = [row]
+    if case == "locked":
+        row["orderStatus"] = "SALE_CONFIRM"
+    elif case == "ambiguous":
+        rows.append(dict(row, id="td_other"))
+    elif case == "already_noted":
+        row["note"] = "Hoàn khách 135 THB (đơn đổi Pancake) | Ghi chú của sale"
+    elif case == "unknown_note":
+        del row["note"]
+    td.lookup_rows_by_reference[order["id"]] = rows
+    service.sync_once()
+    assert not td.field_update_calls and not td.status_update_calls and not td.create_calls
+
+
 def test_sync_exchange_order_uses_remaining_cod_from_pancake(tmp_path: Path) -> None:
     settings = _dummy_settings(tmp_path)
     _write_basic_sync_config(settings)

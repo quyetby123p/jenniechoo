@@ -44,6 +44,7 @@
     "order_created_at_paths": ["inserted_at", "created_at", "createdAt", "updated_at"],
     "items_paths": ["items[]"],
     "strict_size_shop_ids": ["407330767"],
+    "exchange_refund_note_shop_ids": ["407330767"],
     "item_code_paths": [
       "variation_info.product_id",
       "variation_info.custom_id",
