@@ -306,52 +306,7 @@ def inspect(c, p):
     return result
 
 
-def release_read(c,p):
-    """Read only the fixed set of approved results in this account."""
-    from app.jc_reel_draft import require
-    result=check_identity(c)
-    out={"observed":int(time.time()),"schema":"release-review-v1","items":{}}
-    plan=json.loads(p["records"])
-    for key,rec in plan.items():
-        try:
-            path="/"+rec["campaign"]
-            require(re.fullmatch(r"/[1-9]\d{5,23}",path),"id")
-            fields=("id,account_id,status,effective_status,daily_budget,stop_time,objective,"
-                    "adsets.limit(5){id,campaign_id,status,effective_status,start_time,end_time,lifetime_budget,"
-                    "optimization_goal,destination_type"+(",ad_set_goal,value_rules_applied" if key!="album" else "")+"},"
-                    "ads.limit(5){id,adset_id,status,effective_status,creative{id,call_to_action_type}}")
-            row=c._request("GET",path,params={"fields":fields})
-            require(row["id"]==rec["campaign"] and row["account_id"]==p["account"],"profile")
-            for child in ("adsets","ads"):
-                require(not row[child].get("paging",{}).get("next"),"count")
-            sets={g["id"]:g for g in row["adsets"]["data"]}
-            ads={a["id"]:a for a in row["ads"]["data"]}
-            require(set(sets)==set(rec["groups"]) and set(ads)==set(rec["ads"]),"children")
-            root=dict(status=row["status"],effective=row.get("effective_status"),day=row.get("daily_budget"),
-                      end=row.get("stop_time"),groups=[])
-            for gid,aid in zip(rec["groups"],rec["ads"]):
-                g,a=sets[gid],ads[aid]
-                require(g["campaign_id"]==row["id"] and a["adset_id"]==gid and a["creative"]["id"]==rec["creative"],"links")
-                root["groups"].append(dict(status=g["status"],effective=g.get("effective_status"),
-                    start=g.get("start_time"),end=g.get("end_time"),goal=(g.get("ad_set_goal") or {}).get("type"),
-                    rules=g.get("value_rules_applied"),ad=a["status"],delivery=a.get("effective_status"),
-                    button=a["creative"].get("call_to_action_type"),optimization=g["optimization_goal"],destination=g["destination_type"]))
-            if key=="album":
-                info=creative_summary(c,rec["creative"])
-                require(info["object_story_id"]==info["effective_object_story_id"]==rec["story"],"post")
-                root.update(greeting=info["greeting"].get("digest")==rec["digest"],
-                        reminder_disabled=info["greeting"].get("reminder_disabled"))
-            out["items"][key]=root
-        except Exception as exc:
-            out["items"][key]=dict(error=reason(exc),codes=re.findall(r"\b(?:sub)?code=\d+",str(exc)))
-    return out
-
-
 def execute(p):
-    if p.get("op")=="inspect" and p.get("view")=="specific_release":
-        raw=json.dumps(p,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()
-        if hashlib.sha256(raw).hexdigest()!="6ed63407c7a9bb1dea56d210e54fca136e01c0f877f6e1a083cda798ae270bdd" or time.time()>=p["expires"]:raise ValueError("Denied")
-        return release_read(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
