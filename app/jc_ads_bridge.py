@@ -311,13 +311,36 @@ def album_draft(c,p):
     import app
     import unicodedata
     from app.jc_reel_draft import read_node, require, configure_groups, verified_group, require_children
-    created={"campaign":p["campaign"],"group":p["group"]}
+    created={"campaign":p["campaign"],"group":p["group"],"creative":p["creative"]}
     checks={}
     stage="profile"
     try:
         def live():
             require(time.time()<p["expires"] and p["status"]=="PAUSED", "expired")
         live()
+        dispatch=c._request
+        limits=iter((35,65,110))
+        def guarded(method,path,**kw):
+            if method=="POST":
+                data=kw["data"]
+                require(path=="/"+c.ad_account_id+"/ads" and data.get("status")=="PAUSED"
+                        and data["adset_id"]==created["group"] and data["name"]==p["ad_name"]
+                        and data["creative"]=={"creative_id":created["creative"]} and not created.get("ad"),"write")
+                live()
+                return dispatch(method,path,**kw)
+            require(method=="GET","read")
+            while True:
+                live()
+                try:
+                    return dispatch(method,path,**kw)
+                except MetaApiError as exc:
+                    if not re.search(r"\bcode=17\b|\bsubcode=2446079\b",str(exc)):
+                        raise
+                    delay=next(limits,None)
+                    if not delay:raise
+                    checks["waited"]=checks.get("waited",0)+delay
+                    time.sleep(delay)
+        c._request=guarded
         acct=check_identity(c)["account"]
         require(acct["account_status"]==1 and acct["currency"]=="VND"
                 and acct["timezone_name"]=="Asia/Ho_Chi_Minh","account")
@@ -339,7 +362,12 @@ def album_draft(c,p):
                 and p["title"].upper() in unicodedata.normalize("NFKC",row["message"]).upper(), "album")
         checks["album"]=True
         stage="duplicates"
-        hits=duplicates(c,"0",story)
+        require(0 < p["since"] < time.time() and time.time()-p["since"]<7200,"recent")
+        hits=[]
+        for record in list_edge(c,"ads","id,creative{id,object_story_id,effective_object_story_id}",updated_since=p["since"]):
+            cr=record.get("creative") or {}
+            if cr.get("id")==created["creative"] or story in (cr.get("object_story_id"),cr.get("effective_object_story_id")):
+                hits.append(record["id"])
         if hits:
             return dict(verified=False,stage=stage,matches=len(hits),created=created)
         stage="empty"
@@ -381,13 +409,6 @@ def album_draft(c,p):
                 "original")
             greet=greeting_check(cr.get("page_welcome_message"))
             checks.update(story=story,cta=cr.get("call_to_action_type"),greeting=greet.get("complete_match",False))
-            if not checks["cta"]:
-                feed=read_node(c,created["creative"],"asset_feed_spec").get("asset_feed_spec") or {}
-                types=feed.get("call_to_action_types") or []
-                acts=[s["type"] for s in feed.get("call_to_actions",[]) if s.get("type")]
-                checks["feed_action"]=sorted(set(types+acts))
-                if set(types+acts)=={"MESSAGE_PAGE"}:
-                    checks["cta"]="MESSAGE_PAGE"
             require(checks["greeting"] and checks["cta"]=="MESSAGE_PAGE","creative")
         def verify_group():
             group=verified_group(c,created["group"],created["campaign"],group_data)
@@ -406,154 +427,16 @@ def album_draft(c,p):
         stage="verify_group"
         verify_group()
         live()
-        stage="reference"
-        ref=creative_summary(c,p["reference"],reference=True)
-        require(ref.get("object_story_id")==p["reference_story"] and
-                ref.get("destination")=="MESSENGER" and ref.get("call_to_action_type")=="MESSAGE_PAGE"
-                and ref.get("optimization")=="DEGREES_OF_FREEDOM" and "bodies" in ref.get("feed_fields",[]),
-                "reference")
-        stage="creative_preflight"
-        creative_name=slot.ad_name+"_CR"
-        existing=c._request("GET","/"+c.ad_account_id+"/adcreatives",params=dict(
-            fields="id,name,object_story_id,effective_object_story_id",limit=80))
-        for prior in existing["data"]:
-            require(prior.get("name")!=creative_name and story not in
-                    (prior.get("object_story_id"),prior.get("effective_object_story_id")),"creative_exists")
-        checks["variants"]=[]
-        try:
-            eligibility=c._request("GET","/"+story,params=dict(fields="id,is_published,is_eligible_for_promotion"),
-                                   access_token=c.settings.meta_page_access_token or None)
-        except MetaApiError:
-            eligibility={}
-        checks["eligible"]=eligibility.get("is_eligible_for_promotion")
-        require(checks["eligible"] is not False and eligibility.get("is_published") is not False,"eligibility")
-        def detail(ex):
-            if not re.match(r"Meta API loi \(400\):",str(ex)):
-                raise ex
-            clean=str(ex)[:320]
-            if re.search(r"(?i)https?://|access.token|bearer|[\w-]{40,}",clean):
-                return "invalid"
-            return clean
-        stage="access"
-        def scope_err(exc):
-            return re.findall(r"\b(?:sub)?code=\d+",str(exc))[:2] or ["unavailable"]
-        try:
-            granted=c._request("GET","/me/permissions",params={"limit":100})
-            keep={"ads_management","pages_read_engagement","pages_manage_ads","pages_messaging","pages_show_list"}
-            checks["scopes"]={v["permission"]:v["status"] for v in granted["data"] if v["permission"] in keep}
-        except MetaApiError as exc:
-            checks["scope_read"]=scope_err(exc)
-        def scrub(e):
-            s=str(e)[:350]
-            if re.search(r"(?i)https?://|access.token|bearer|[\w-]{36,}|\d{8,}",s):
-                return scope_err(e)
-            return s
-        stage="check_advertising"
-        try:
-            advertised=c._request("GET","/me/accounts",params=dict(fields="id,tasks",limit=100))
-            same=[v for v in advertised["data"] if v.get("id")==page]
-            if len(same)==1:
-                tasks=same[0].get("tasks") or []
-                checks["advertise"]="ADVERTISE" in tasks if tasks else None
-            checks["listed"]=bool(same)
-        except MetaApiError as exc:
-            checks["list_error"]=scope_err(exc)
-        for key,node in (("current",story),("collection",p["reference_story"]),("reel",p["comparison"])):
-            try:
-                node_read=c._request("GET","/"+node,params={"fields":"id,created_time"})
-                checks[key+"_via_ads"]=node_read.get("id")==node
-            except MetaApiError as exc:
-                checks[key+"_via_ads"]=scrub(exc) if key=="current" else scope_err(exc)
-            try:
-                state=c._request("GET","/"+node,params={"fields":"id,call_to_action,status_type"},
-                                   access_token=c.settings.meta_page_access_token or None)
-                require(state["id"]==node,stage)
-                checks[key+"_cta"]=(state.get("call_to_action") or {}).get("type")
-            except MetaApiError as exc:
-                checks[key+"_via_page"]=scope_err(exc)
-        require("current_cta" in checks and not checks["current_cta"],"post_changed")
-        require(checks.get("advertise") is not False and
-                checks.get("scopes",{}).get("ads_management")=="granted","access")
-        cta={"type":"MESSAGE_PAGE","value":{"app_destination":"MESSENGER"}}
-        options=[]
-        page_auth=c.settings.meta_page_access_token
-        if page_auth:
-            try:
-                me=c._request("GET","/me",params=dict(fields="id"),access_token=page_auth)
-                require(me.get("id")==page,"page")
-                a=c._request("GET","/"+c.ad_account_id,params=dict(fields="id,user_tasks"),
-                             access_token=page_auth)
-                checks["page_can_advertise"]=(a["id"]==c.ad_account_id and "ADVERTISE" in (a.get("user_tasks") or []))
-            except MetaApiError as exc:
-                checks["page_account_check"]=scope_err(exc)
-            if checks.get("page_can_advertise"):
-                options.append(("owner_authorized",{"call_to_action":cta}))
-        options.append(("messenger_action",{"asset_feed_spec":{
-               "optimization_type":"DEGREES_OF_FREEDOM","call_to_actions":[cta],
-               "call_to_action_types":["MESSAGE_PAGE"]}}))
-        options.append(("messenger_type",{"asset_feed_spec":{
-               "optimization_type":"DEGREES_OF_FREEDOM","call_to_action_types":["MESSAGE_PAGE"]}}))
-        original_error=c._extract_error_message
-        def report(raw):
-            try:
-                err=json.loads(raw)["error"]
-                fields=(err.get("error_data") or {}).get("blame_field_specs") or []
-                step["fields"]=[k for field in fields[:5] for k in field if isinstance(k,str)
-                                 and re.fullmatch("[a-z_]{1,36}",k)]
-                step["transient"]=bool(err.get("is_transient"))
-                for k in ("message","error_user_title"):
-                    msg=str(err.get(k) or "")[:150]
-                    if not re.search(r"(?i)https?://|access.token|bearer|[\w-]{36,}|\d{8,}",msg):
-                        step[k]=msg
-            except Exception:
-                pass
-            return original_error(raw)
-        c._extract_error_message=report
-        path="/"+c.ad_account_id+"/adcreatives"
-        for label,config in options:
-            live()
-            stage="creative_preflight"
-            body=dict(name=creative_name,object_story_id=story,page_welcome_message=welcome,**config)
-            require_children(c,created["group"],"ads",[])
-            auth=page_auth if label=="owner_authorized" else c._get_creative_access_token()
-            step={"mode":label}
-            checks["variants"].append(step)
-            try:
-                answer=c._request("POST",path,data=dict(body,execution_options=["validate_only"]),
-                    access_token=auth)
-            except MetaApiError as exc:
-                step["validation"]=detail(exc)
-                if not re.search(r"\bcode=100\b",str(exc)) or step.get("transient"):raise
-                continue
-            if answer.get("id"):
-                created["creative"]=answer["id"]
-                break
-            require(answer.get("success") is True, "no_validation")
-            step["validation"]=True
-            stage="create_creative"
-            live()
-            try:
-                created["creative"]=c._request("POST",path,data=body,
-                            access_token=auth)["id"]
-                break
-            except MetaApiError as exc:
-                step["rejected"]=detail(exc)
-                if not re.search(r"\bcode=100\b",str(exc)) or step.get("transient"):raise
-        require(created.get("creative"),"creative")
         stage="verify_creative"
         verify_creative()
-        stage="verify_group"
-        verify_campaign()
-        require_children(c,created["campaign"],"adsets",[created["group"]])
-        require_children(c,created["group"],"ads",[]) 
-        stage="verify_group"
-        verify_group()
-        stage="validate_ad"
-        live()
-        params=dict(name=slot.ad_name,adset_id=created["group"],status="PAUSED",
-                    creative={"creative_id":created["creative"]},execution_options=["validate_only"])
-        pre=c._request("POST","/"+c.ad_account_id+"/ads",data=params)
-        require(pre.get("success") is True and not pre.get("id"),"ad_validation")
+        stage="post_button"
+        def verify_post():
+            info=c._request("GET","/"+story,params={"fields":"id,call_to_action"},
+                            access_token=c.settings.meta_page_access_token or None)
+            require(info.get("id")==story,"identity")
+            checks["post_button"]=(info.get("call_to_action") or {}).get("type")
+        verify_post()
+        stage="ready"
         require_children(c,created["group"],"ads",[])
         verify_campaign()
         stage="create_ad"
@@ -571,6 +454,7 @@ def album_draft(c,p):
         verify_creative()
         require_children(c,created["campaign"],"adsets",[created["group"]])
         require_children(c,created["group"],"ads",[created["ad"]])
+        verify_post()
         return dict(verified=True,status="PAUSED",created=created,budget=p["budget"],checks=checks,
                     template=template,observed=int(time.time()))
     except Exception as exc:
@@ -589,7 +473,7 @@ def album_draft(c,p):
 def execute(p):
     if p.get("op")=="album_paused":
         payload=json.dumps(p,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()
-        if hashlib.sha256(payload).hexdigest()!="f3e064b9fa4fdf70e8c746aded2be883d041fc21ab68a1ce1632ddf357150d38" or p["expires"]<=time.time():
+        if hashlib.sha256(payload).hexdigest()!="8e5ed30f93a3889f0a574493c7554a5c5cfb981deb5930519e0135c457d6b58e" or p["expires"]<=time.time():
             raise ValueError("Denied")
         return album_draft(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
