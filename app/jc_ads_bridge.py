@@ -311,7 +311,7 @@ def album_draft(c,p):
     import app
     import unicodedata
     from app.jc_reel_draft import read_node, require, configure_groups, verified_group, require_children
-    created={}
+    created={"campaign":p["campaign"]}
     checks={}
     stage="profile"
     try:
@@ -342,9 +342,9 @@ def album_draft(c,p):
         hits=duplicates(c,"0",story)
         if hits:
             return dict(verified=False,stage=stage,matches=len(hits),created=created)
-        stage="campaign_names"
-        for prior in list_edge(c,"campaigns","id,name"):
-            require(prior.get("name")!=p["name"],"duplicate")
+        stage="empty"
+        require_children(c,created["campaign"],"adsets",[])
+        checks["empty"]=True
         checks["unique"]=True
         stage="greeting"
         cfg=json.loads((Path(app.__file__).resolve().parents[1]/"config"/"message_templates.json").read_text(encoding="utf-8-sig"))
@@ -393,14 +393,12 @@ def album_draft(c,p):
             checks.update(group=group["status"],destination=group["destination_type"],
                           goal=group["optimization_goal"],target=audience_summary(actual),
                           window=group["attribution_spec"])
-        stage="create_campaign"
-        live()
-        created["campaign"]=c.create_campaign(plan)
         stage="verify_campaign"
         verify_campaign()
         stage="create_creative"
         live()
-        cta={"type":"MESSAGE_PAGE","value":{"app_destination":"MESSENGER"}}
+        c.settings.meta_instagram_user_id=""
+        cta={"type":"MESSAGE_PAGE"}
         created["creative"]=c.create_ad_creative(plan,slot,post,destination_type_override="MESSENGER",
                                             extra_payload_overrides={"call_to_action":cta})
         stage="verify_creative"
@@ -429,7 +427,12 @@ def album_draft(c,p):
         return dict(verified=True,status="PAUSED",created=created,budget=p["budget"],checks=checks,
                     template=template,observed=int(time.time()))
     except Exception as exc:
-        return dict(verified=False,stage=stage,created=created,checks=checks,problem=reason(exc),
+        msg=""
+        if isinstance(exc,MetaApiError) and re.match(r"Meta API loi \(4\d\d\):", str(exc)):
+            clean=str(exc)[:440]
+            if not re.search(r"(?i)https?://|access.token|bearer|[\w-]{40,}",clean):
+                msg=clean
+        return dict(verified=False,stage=stage,created=created,checks=checks,problem=reason(exc),message=msg,
                     codes=re.findall(r"\b(?:sub)?code=\d+",str(exc)))
 
 
@@ -439,7 +442,7 @@ def album_draft(c,p):
 def execute(p):
     if p.get("op")=="album_paused":
         payload=json.dumps(p,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()
-        if hashlib.sha256(payload).hexdigest()!="32adbe381a515dfc9e0bee1dbfe03810cd40f7c07afd7769b55ceac322ac1c11" or p["expires"]<=time.time():
+        if hashlib.sha256(payload).hexdigest()!="748ac168e0e8fd0c7026e5ca78ef309051c3a59c5e6f32eacbd3a459a6d72e73" or p["expires"]<=time.time():
             raise ValueError("Denied")
         return album_draft(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
