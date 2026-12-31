@@ -307,165 +307,74 @@ def inspect(c, p):
 
 
 def album_draft(c,p):
-    """Single approved, expiring, immutable draft. Never change an existing object."""
-    import app
+    """Read back only the already existing paused objects and source album."""
     import unicodedata
-    from app.jc_reel_draft import read_node, require, configure_groups, verified_group, require_children
-    created={"campaign":p["campaign"],"group":p["group"],"creative":p["creative"]}
+    from app.jc_reel_draft import require
+    created={"campaign":p["campaign"],"group":p["group"],"ad":p["ad"],"creative":p["creative"]}
     checks={}
-    stage="profile"
+    stage="story"
     try:
-        def live():
-            require(time.time()<p["expires"] and p["status"]=="PAUSED", "expired")
-        live()
-        dispatch=c._request
-        limits=iter((35,65,110))
-        def guarded(method,path,**kw):
-            if method=="POST":
-                data=kw["data"]
-                require(path=="/"+c.ad_account_id+"/ads" and data.get("status")=="PAUSED"
-                        and data["adset_id"]==created["group"] and data["name"]==p["ad_name"]
-                        and data["creative"]=={"creative_id":created["creative"]} and not created.get("ad"),"write")
-                live()
-                return dispatch(method,path,**kw)
-            require(method=="GET","read")
-            while True:
-                live()
+        def fetch(node, fields, owner=False):
+            for pause in (0,80,155,300):
+                if pause:time.sleep(pause)
+                require(time.time()<p["expires"] and p["status"]=="PAUSED","expired")
                 try:
-                    return dispatch(method,path,**kw)
+                    return c._request("GET","/"+node,params={"fields":fields},
+                            access_token=c.settings.meta_page_access_token if owner else None)
                 except MetaApiError as exc:
-                    if not re.search(r"\bcode=17\b|\bsubcode=2446079\b",str(exc)):
-                        raise
-                    delay=next(limits,None)
-                    if not delay:raise
-                    checks["waited"]=checks.get("waited",0)+delay
-                    time.sleep(delay)
-        c._request=guarded
-        acct=check_identity(c)["account"]
-        require(acct["account_status"]==1 and acct["currency"]=="VND"
-                and acct["timezone_name"]=="Asia/Ho_Chi_Minh","account")
-        require(p["destination"]=="MESSENGER" and type(p["budget"])==int and p["budget"]>0, "scope")
-        page=c.settings.meta_page_id
-        story=p["story"]
-        require(re.fullmatch(re.escape(page)+r"_[1-9]\d{5,23}",story), "story")
-        stage="verify_album"
-        stamp=datetime.fromisoformat(p["published"])
-        resp=c._request("GET", "/"+page+"/posts",params=dict(
-                fields="id,created_time,message,attachments{type,media_type}",
-                since=int(stamp.timestamp())-1800,until=int(stamp.timestamp())+1800,limit=30),
-                access_token=c.settings.meta_page_access_token or None)
-        matched=[v for v in resp["data"] if v["id"]==story]
-        require(len(matched)==1, "identity")
-        row=matched[0]
-        item=row["attachments"]["data"][0]
-        require(datetime.fromisoformat(row["created_time"])==stamp and item.get("media_type")=="album"
-                and p["title"].upper() in unicodedata.normalize("NFKC",row["message"]).upper(), "album")
-        checks["album"]=True
-        stage="duplicates"
-        require(0 < p["since"] < time.time() and time.time()-p["since"]<7200,"recent")
-        hits=[]
-        for record in list_edge(c,"ads","id,creative{id,object_story_id,effective_object_story_id}",updated_since=p["since"]):
-            cr=record.get("creative") or {}
-            if cr.get("id")==created["creative"] or story in (cr.get("object_story_id"),cr.get("effective_object_story_id")):
-                hits.append(record["id"])
-        if hits:
-            return dict(verified=False,stage=stage,matches=len(hits),created=created)
-        stage="empty"
-        require_children(c,created["campaign"],"adsets",[created["group"]])
-        require_children(c,created["group"],"ads",[])
-        checks["empty"]=True
-        checks["unique"]=True
-        stage="greeting"
-        cfg=json.loads((Path(app.__file__).resolve().parents[1]/"config"/"message_templates.json").read_text(encoding="utf-8-sig"))
-        template=cfg["default_template_name"]
-        require(template==p["template"],stage)
-        welcome=cfg["templates"][template]["creative_patch"]["page_welcome_message"]
-        require(welcome and greeting_check(welcome).get("complete_match"),stage)
-        plan=SimpleNamespace(campaign_name=p["name"],objective="OUTCOME_ENGAGEMENT",
-                budget_daily_vnd=p["budget"],message_template_name=template,
-                raw={"creative_payload_overrides":{"page_welcome_message":welcome}})
-        post=SimpleNamespace(page_id=page,object_story_id=story,video_id=None)
-        target=dict(geo_locations={"countries":["TH"]},age_min=p["minimum"],age_max=65,
-            genders=[2],age_range=[p["lower"],p["upper"]],targeting_automation={"advantage_audience":1},
-            publisher_platforms=["facebook"],facebook_positions=["feed"])
-        stage="plan"
-        slot,group_data=configure_groups(c,[dict(id="broad",name=p["label"],targeting=target)],
-                                         plan,post,p["ad_name"])[0]
-        require(group_data["status"]=="PAUSED" and group_data["destination_type"]=="MESSENGER"
-                and group_data["promoted_object"]["page_id"]==page
-                and group_data["optimization_goal"]=="MESSAGING_PURCHASE_CONVERSION"
-                and group_data["attribution_spec"]==[dict(event_type="CLICK_THROUGH",window_days=1)],stage)
-        def verify_campaign():
-            camp=read_node(c,created["campaign"],"account_id,status,objective,daily_budget,name")
-            require(camp["account_id"]==c.settings.meta_ad_account_id and camp["status"]=="PAUSED"
-                and camp["name"]==plan.campaign_name and int(camp["daily_budget"])==p["budget"]
-                and camp["objective"]==plan.objective, "campaign")
-            checks["campaign"]=camp["status"]
-        def verify_creative():
-            cr=read_node(c,created["creative"],"account_id,object_story_id,effective_object_story_id,"
-                        "call_to_action_type,page_welcome_message")
-            require(cr["account_id"]==c.settings.meta_ad_account_id and
-                {cr[k] for k in ("object_story_id","effective_object_story_id") if cr.get(k)}=={story},
-                "original")
-            greet=greeting_check(cr.get("page_welcome_message"))
-            checks.update(story=story,cta=cr.get("call_to_action_type"),greeting=greet.get("complete_match",False))
-            require(checks["greeting"] and checks["cta"]=="MESSAGE_PAGE","creative")
-        def verify_group():
-            group=verified_group(c,created["group"],created["campaign"],group_data)
-            require(group.get("attribution_spec")==group_data["attribution_spec"],"window")
-            actual=read_node(c,created["group"],"targeting")["targeting"]
-            keys=("age_min","age_max","age_range","genders","publisher_platforms","facebook_positions")
-            require(all(actual.get(key)==target[key] for key in keys) and
-                    actual["targeting_automation"]["advantage_audience"]==1 and
-                    actual["geo_locations"]["countries"]==["TH"] and not any(actual.get(k) for k in
-                    ("interests","flexible_spec","custom_audiences","excluded_custom_audiences","behaviors")),"target")
-            checks.update(group=group["status"],destination=group["destination_type"],
-                          goal=group["optimization_goal"],target=audience_summary(actual),
-                          window=group["attribution_spec"])
-        stage="verify_campaign"
-        verify_campaign()
-        stage="verify_group"
-        verify_group()
-        live()
-        stage="verify_creative"
-        verify_creative()
-        stage="post_button"
-        def verify_post():
-            info=c._request("GET","/"+story,params={"fields":"id,call_to_action"},
-                            access_token=c.settings.meta_page_access_token or None)
-            require(info.get("id")==story,"identity")
-            checks["post_button"]=(info.get("call_to_action") or {}).get("type")
-        verify_post()
-        stage="ready"
-        require_children(c,created["group"],"ads",[])
-        verify_campaign()
-        stage="create_ad"
-        live()
-        created["ad"]=c.create_ad(plan,slot,created["group"],created["creative"],destination_type_override="MESSENGER")
-        stage="verify_ad"
-        ad=read_node(c,created["ad"],"name,account_id,campaign_id,adset_id,status,creative{id}")
-        require(ad["account_id"]==c.settings.meta_ad_account_id and ad["campaign_id"]==created["campaign"]
-                and ad["status"]=="PAUSED" and ad["adset_id"]==created["group"] and ad["name"]==p["ad_name"]
-                and ad["creative"]["id"]==created["creative"],stage)
-        checks["ad"]=ad["status"]
+                    if pause==300 or not re.search(r"\bcode=17\b|\bsubcode=2446079\b",str(exc)):raise
+        require(p["story"].startswith(c.settings.meta_page_id+"_") and p["account"]==c.settings.meta_ad_account_id,"profile")
+        story=fetch(p["story"],"id,created_time,message,call_to_action,attachments{media_type}",True)
+        checks["story"]=story.get("id")
+        checks["post_button"]=(story.get("call_to_action") or {}).get("type")
+        checks["album"]=story.get("id")==p["story"] and story["attachments"]["data"][0]["media_type"]=="album" and (
+                p["title"].upper() in unicodedata.normalize("NFKC",story["message"]).upper()) and (
+                datetime.fromisoformat(story["created_time"])==datetime.fromisoformat(p["published"]))
+        require(checks["album"],stage)
         stage="readback"
-        verify_campaign()
-        verify_group()
-        verify_creative()
-        require_children(c,created["campaign"],"adsets",[created["group"]])
-        require_children(c,created["group"],"ads",[created["ad"]])
-        verify_post()
-        return dict(verified=True,status="PAUSED",created=created,budget=p["budget"],checks=checks,
-                    template=template,observed=int(time.time()))
+        root=fetch(p["campaign"],"id,account_id,name,objective,status,effective_status,daily_budget,"
+              "adsets.limit(2){id,campaign_id,status,effective_status,destination_type,optimization_goal,"
+              "attribution_spec,promoted_object,targeting,ads.limit(2){id,adset_id,name,status,effective_status,"
+              "creative{id,object_story_id,effective_object_story_id,call_to_action_type,page_welcome_message}}}")
+        def child(parent,edge):
+            data=parent[edge]
+            checks[edge]=len(data["data"])
+            require(not data.get("paging",{}).get("next") and len(data["data"])==1,"count")
+            return data["data"][0]
+        group=child(root,"adsets")
+        ad=child(group,"ads")
+        creative=ad["creative"]
+        checks["effective"]={}
+        for k,v in (("campaign",root),("group",group),("ad",ad)):
+            checks[k]=v["status"]
+            checks["effective"][k]=v.get("effective_status")
+            require(v["id"]==created[k] and v["status"]=="PAUSED" and v.get("effective_status")!="ACTIVE",k)
+        stage="campaign"
+        require(root["account_id"]==p["account"] and root["name"]==p["name"] and root["objective"]=="OUTCOME_ENGAGEMENT"
+                and int(root["daily_budget"])==p["budget"],stage)
+        stage="group"
+        actual=group["targeting"]
+        checks.update(destination=group["destination_type"],goal=group["optimization_goal"],
+                target=audience_summary(actual),window=group["attribution_spec"])
+        require(group["campaign_id"]==root["id"] and group["promoted_object"]["page_id"]==p["page"]
+                and checks["destination"]==p["destination"]=="MESSENGER" and checks["goal"]=="MESSAGING_PURCHASE_CONVERSION"
+                and checks["window"]==[dict(event_type="CLICK_THROUGH",window_days=1)],stage)
+        require(actual["age_min"]==p["minimum"] and actual["age_max"]==65 and actual["genders"]==[2]
+                and actual["age_range"]==[p["lower"],p["upper"]] and actual["publisher_platforms"]==["facebook"]
+                and actual["facebook_positions"]==["feed"] and actual["geo_locations"]["countries"]==["TH"]
+                and actual["targeting_automation"]["advantage_audience"]==1 and not any(actual.get(k) for k in
+                    ("interests","flexible_spec","custom_audiences","excluded_custom_audiences","behaviors")),stage)
+        stage="ad"
+        require(ad["adset_id"]==group["id"] and ad["name"]==p["ad_name"] and creative["id"]==created["creative"],stage)
+        require({creative[k] for k in ("object_story_id","effective_object_story_id") if creative.get(k)}=={p["story"]},stage)
+        checks["cta"]=creative.get("call_to_action_type")
+        checks["greeting"]=greeting_check(creative.get("page_welcome_message")).get("complete_match")
+        require(checks["greeting"] and checks["cta"]=="MESSAGE_PAGE",stage)
+        return dict(verified=True,status="PAUSED",created=created,budget=int(root["daily_budget"]),checks=checks,
+                    template=p["template"],observed=int(time.time()))
     except Exception as exc:
-        msg=""
-        if isinstance(exc,MetaApiError) and re.match(r"Meta API loi \(4\d\d\):", str(exc)):
-            clean=str(exc)[:440]
-            if not re.search(r"(?i)https?://|access.token|bearer|[\w-]{40,}",clean):
-                msg=clean
-        return dict(verified=False,stage=stage,created=created,checks=checks,problem=reason(exc),message=msg,
+        return dict(verified=False,stage=stage,created=created,checks=checks,problem=reason(exc),
                     codes=re.findall(r"\b(?:sub)?code=\d+",str(exc)))
-
 
 
 
@@ -473,7 +382,7 @@ def album_draft(c,p):
 def execute(p):
     if p.get("op")=="album_paused":
         payload=json.dumps(p,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()
-        if hashlib.sha256(payload).hexdigest()!="8e5ed30f93a3889f0a574493c7554a5c5cfb981deb5930519e0135c457d6b58e" or p["expires"]<=time.time():
+        if hashlib.sha256(payload).hexdigest()!="99011c5e0019545a32b5deb447f7e095d41915f734f3afe64fcb6baaed0ec07a" or p["expires"]<=time.time():
             raise ValueError("Denied")
         return album_draft(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
