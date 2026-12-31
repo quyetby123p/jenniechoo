@@ -1921,6 +1921,20 @@ def test_sync_partial_transfer_keeps_total_cod_and_sets_deposit(tmp_path: Path) 
     assert payload["codTransferred"] == 10000
 
 
+class RefundTestClient(FakeThaiDuongClient):
+    clamp_cod = False
+
+    def update_order_fields_for_sync(self, **kwargs: Any) -> dict[str, Any]:
+        result = super().update_order_fields_for_sync(**kwargs)
+        for rows in self.lookup_rows_by_reference.values():
+            for row in rows:
+                if row["id"] == kwargs["order_id"]:
+                    row.update(kwargs["payload"])
+                    if self.clamp_cod:
+                        row["cod"] = 0
+        return result
+
+
 def _refund_case(tmp_path: Path, shop: int = 407330767):
     settings = _dummy_settings(tmp_path, pancake_shop_id=shop)
     _write_basic_sync_config(settings)
@@ -1937,18 +1951,19 @@ def _refund_case(tmp_path: Path, shop: int = 407330767):
         "note": "Giao buổi chiều",
         "items": [{"quantity": 1, "variation_info": {"sku": "JC-A-777-KEM-L", "retail_price": 200000}}],
     }
-    td = FakeThaiDuongClient(product_rows=[{"id": 1, "sku": "THA356-JC-A-777-Kem-L"}])
+    td = RefundTestClient(product_rows=[{"id": 1, "sku": "THA356-JC-A-777-Kem-L"}])
     service = PancakeToThaiDuongSyncService(settings, logging.getLogger("test"), FakePancakeClient([order]), td)
     return service, td, order
 
 
 @pytest.mark.parametrize(("due", "amount"), [(-13500, "135"), (-12525, "125.25"), (-70, "0.70")])
-def test_jc_negative_exchange_keeps_zero_cod_and_notes_refund(tmp_path: Path, due: int, amount: str) -> None:
+def test_jc_negative_exchange_keeps_signed_cod_and_notes_refund(tmp_path: Path, due: int, amount: str) -> None:
     service, td, order = _refund_case(tmp_path)
     order["money_to_collect"] = order["cod"] = due
     assert service.sync_once()["created"] == 1
     payload = td.create_calls[0]
-    assert payload["cod"] == payload["codTransferred"] == 0
+    assert payload["cod"] == due / 100
+    assert payload["codTransferred"] == 0
     assert payload["orderStatus"] == "SALE_CONFIRM"
     assert payload["note"] == (
         f"Hoàn khách {amount} THB (đơn đổi Pancake) | Pancake order JCT101 | Pancake ID: JCT101 | Ghi chú: Giao buổi chiều"
@@ -1978,6 +1993,51 @@ def test_no_unverified_refund_instruction(tmp_path: Path, case: str) -> None:
         order["note"] = "Đã hoàn tiền cho khách"
     assert service.sync_once()["created"] == 1
     assert "Hoàn khách" not in td.create_calls[0]["note"]
+    if case == "ordinary":
+        assert td.create_calls[0]["cod"] == -135  # normal COD already follows money_to_collect
+    else:
+        assert td.create_calls[0]["cod"] >= 0
+
+
+def test_jc_exchange_repairs_zero_cod_even_with_existing_note(tmp_path: Path) -> None:
+    service, td, order = _refund_case(tmp_path)
+    order["cod"] = 0
+    row = {
+        "id": "td_test", "pancakeOrderId": order["id"], "orderStatus": "DRAFT",
+        "paymentType": "COD", "cod": 0, "codTransferred": 0,
+        "note": "Hoàn khách 135 THB (đơn đổi Pancake) | Ghi chú của sale",
+    }
+    td.lookup_rows_by_reference[order["id"]] = [row]
+    service.sync_once()
+    assert len(td.field_update_calls) == 1
+    assert td.field_update_calls[0]["payload"] == {"paymentType": "COD", "cod": -135, "codTransferred": 0}
+    assert row["cod"] == -135
+    service.sync_once()
+    assert len(td.field_update_calls) == 1
+    assert not td.status_update_calls and not td.create_calls
+
+
+@pytest.mark.parametrize("locked", [True, False])
+def test_exchange_refund_detects_server_replacing_negative_cod_with_zero(tmp_path: Path, locked: bool) -> None:
+    service, td, order = _refund_case(tmp_path)
+    cfg = load_json(service.settings.pancake_td_sync_config_path)
+    cfg["thai_duong"]["payment_sync"]["post_create_enabled"] = True
+    dump_json(service.settings.pancake_td_sync_config_path, cfg)
+    td.clamp_cod = True
+    td.lookup_miss_counts[order["id"]] = 1
+    td.lookup_rows_by_reference[order["id"]] = [{
+        "id": "td_test", "pancakeOrderId": order["id"], "orderStatus": "SALE_CONFIRM" if locked else "DRAFT",
+        "paymentType": "COD", "cod": 0, "codTransferred": 0, "note": "",
+    }]
+    report = service.sync_once()
+    assert report["created"] == 1
+    assert report["payment_failed"] == 1 and not report["payment_synced"]
+    assert any("COD -135 THB" in error for error in report["errors"])
+    assert len(td.field_update_calls) == (0 if locked else 1)
+    assert [call["payload"]["orderStatus"] for call in td.status_update_calls] == ["SALE_CONFIRM"]
+    retry = service.sync_once()
+    assert not retry["payment_failed"] and not retry["created"]
+    assert len(td.status_update_calls) == len(td.create_calls) == 1
 
 
 def test_jc_exchange_refund_note_tracks_changes_without_touching_sale_notes(tmp_path: Path) -> None:
@@ -1993,14 +2053,16 @@ def test_jc_exchange_refund_note_tracks_changes_without_touching_sale_notes(tmp_
         order["cod"] = due
         service.sync_once()
         prefix = f"Hoàn khách {expected} THB (đơn đổi Pancake) | " if expected else ""
-        assert td.field_update_calls[-1]["payload"] == {"note": prefix + original}
-        row["note"] = prefix + original
+        assert td.field_update_calls[-1]["payload"] == {
+            "paymentType": "COD", "cod": due / 100, "codTransferred": 0, "note": prefix + original,
+        }
+        assert row["cod"] == due / 100 and row["note"] == prefix + original
         service.sync_once()
     assert len(td.field_update_calls) == 3
     assert not td.status_update_calls and not td.create_calls
 
 
-@pytest.mark.parametrize("case", ["locked", "ambiguous", "already_noted", "unknown_note"])
+@pytest.mark.parametrize("case", ["locked", "ambiguous", "already_noted", "unknown_note", "settled"])
 def test_exchange_refund_does_not_blindly_overwrite_a_remote_order(tmp_path: Path, case: str) -> None:
     service, td, order = _refund_case(tmp_path)
     row = {
@@ -2013,7 +2075,10 @@ def test_exchange_refund_does_not_blindly_overwrite_a_remote_order(tmp_path: Pat
     elif case == "ambiguous":
         rows.append(dict(row, id="td_other"))
     elif case == "already_noted":
+        row["cod"] = -135
         row["note"] = "Hoàn khách 135 THB (đơn đổi Pancake) | Ghi chú của sale"
+    elif case == "settled":
+        row["note"] = "Đã hoàn tiền cho khách"
     elif case == "unknown_note":
         del row["note"]
     td.lookup_rows_by_reference[order["id"]] = rows
