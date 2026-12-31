@@ -306,304 +306,52 @@ def inspect(c, p):
     return result
 
 
-def bounded_changes(c, envelope):
-    """Apply only an individually signed, expiring set of changes. No generic write routes."""
+def release_read(c,p):
+    """Read only the fixed set of approved results in this account."""
     from app.jc_reel_draft import require
-    p=json.loads(envelope["fixed"])
-    account=c.settings.meta_ad_account_id
-    page=c.settings.meta_page_id
-    at=p["midnight"]
-    run=p["mode"]
-    out={"schema":"sales-release-v1","jobs":{}}
-    def ready():
-        require(time.time()<min(at-240,envelope["expires"]),"expired")
-    ready()
-    require(run=="scheduled" and p["greeting_mode"]=="keep","scope")
-    chk=check_identity(c)["account"]
-    require(chk["account_status"]==1 and chk["currency"]=="VND" and chk["timezone_name"]=="Asia/Ho_Chi_Minh","profile")
-    def sha(value):
-        return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
-    def stamp(s):
-        return int(datetime.fromisoformat(s).timestamp()) if s else 0
-    def node(key,fields):
-        require(re.fullmatch(r"[1-9]\d{4,24}",key),"node")
-        row=c._request("GET","/"+key,params={"fields":"id,account_id,"+fields})
-        require(row["id"]==key and row["account_id"]==account,"identity")
-        return row
-    def edit(key,body):
-        ready()
-        require(re.fullmatch(r"[1-9]\d{4,24}",key),"node")
-        response=c._request("POST","/"+key,data=body)
-        require(response.get("success") is True,"update")
-        job["changes"].append([key,list(body)])
-    def create(edge,data):
-        ready()
-        require(edge in ("campaigns","adsets","ads","adcreatives") and
-                (edge=="adcreatives" or data["status"]=="PAUSED"),"create")
-        response=c._request("POST","/"+c.ad_account_id+"/"+edge,data=data)
-        uid=response["id"]
-        require(re.fullmatch(r"[1-9]\d{4,24}",uid),"created")
-        job["created"][edge]=uid
-        return uid
-    def children(root,key,ids):
-        child=root[key]
-        require(not child.get("paging",{}).get("next") and len(child["data"])==len(ids)
-                and {v["id"] for v in child["data"]}==set(ids),"children")
-        return {v["id"]:v for v in child["data"]}
-    def read(x,kind):
-        web=kind!="mess"
-        fields=("name,status,effective_status,objective,daily_budget,lifetime_budget,spend_cap,stop_time,"
-          "adsets.limit(4){id,name,campaign_id,status,effective_status,start_time,end_time,daily_budget,lifetime_budget,"
-          "promoted_object,optimization_goal,destination_type,targeting,attribution_spec"
-          +(",value_rules_applied,value_rule_set_id,ad_set_goal" if web else "")+"},"
-          "ads.limit(5){id,campaign_id,name,status,effective_status,adset_id,creative{id}}")
-        root=node(x["campaign"],fields)
-        require(root["name"]==x["name"] and root["objective"]==("OUTCOME_SALES" if web else "OUTCOME_ENGAGEMENT")
-                and int(root.get("daily_budget") or 0)==x["budget"] and
-                not int(root.get("lifetime_budget") or 0) and not int(root.get("spend_cap") or 0),"budget")
-        pairs=list(zip(x["groups"],x["ads"])) if kind=="legacy" else [(x["group"],x["ad"])]
-        sets=children(root,"adsets",[g for g,a in pairs])
-        ads=children(root,"ads",[a for g,a in pairs])
-        for i,(g,a) in enumerate(pairs):
-            group,ad=sets[g],ads[a]
-            require(group["campaign_id"]==ad["campaign_id"]==root["id"] and ad["adset_id"]==g
-                    and ad["creative"]["id"]==x["creative"] and ad.get("name")==x.get("ad_name",ad["name"]),"links")
-            require(not int(group.get("daily_budget") or 0),"daily")
-            if kind=="legacy":
-                require(int(group["lifetime_budget"])==x["budget_old"] and stamp(group["start_time"])==x["start"]+86400*i
-                         and stamp(group["end_time"])==x["start"]+86400*(i+1),"timing")
-            else:
-                require(not group.get("end_time") and not int(group.get("lifetime_budget") or 0)
-                        and not root.get("stop_time"),"end")
-            t=group["targeting"]
-            require(t["geo_locations"]["countries"]==["TH"] and t["age_min"]==25 and t["genders"]==[2]
-                   and t["facebook_positions"]==["feed"] and t["publisher_platforms"]==["facebook"]
-                   and not any(t.get(k) for k in ("flexible_spec","interests","custom_audiences","excluded_custom_audiences","behaviors")),"target")
-            if kind in ("new","legacy"):
-                require(t["age_max"]==44 and not t.get("targeting_automation",{}).get("advantage_audience"),"ages")
-            else:
-                require(t["age_max"]==65 and t["age_range"]==([25,54] if web else [35,54]) and
-                        t["targeting_automation"]["advantage_audience"]==1,"ages")
-            dest=group.get("promoted_object") or {}
-            if web:
-                require(group["optimization_goal"]=="OFFSITE_CONVERSIONS" and group["destination_type"] in ("UNDEFINED","WEBSITE")
-                     and dest["pixel_id"]==p["pixel"] and dest["custom_event_type"]=="PURCHASE"
-                     and group.get("value_rules_applied") is False and not group.get("value_rule_set_id"),"sales")
-            else:
-                require(dest["page_id"]==page and group["destination_type"]=="MESSENGER" and
-                    group["optimization_goal"]=="MESSAGING_PURCHASE_CONVERSION" and
-                    group["attribution_spec"]==[dict(event_type="CLICK_THROUGH",window_days=1)],"messenger")
-        return root,sets,ads
-    def snap(x,rows):
-        r,gs,ads=rows
-        return dict(budget=x["budget"],state=[r["status"]]+[v["status"] for v in (*gs.values(),*ads.values())],
-                effective=[r["effective_status"]]+[v["effective_status"] for v in (*gs.values(),*ads.values())],
-                start=[stamp(g.get("start_time")) for g in gs.values()],end=[stamp(g.get("end_time")) for g in gs.values()],
-                goals=[(g.get("ad_set_goal") or {}).get("type") for g in gs.values()],
-                rules=[g.get("value_rules_applied") for g in gs.values()])
-    def active(x,kind,when):
-        job["stage"]="check_schedule"
-        s=snap(x,read(x,kind))
-        require(s["start"]==[when] if when else s["start"][0]<=time.time()+60,"schedule")
-        require(s["state"]==["PAUSED"]*3,"was_paused")
-        job["stage"]="enable_children"
-        edit(x["ad"],{"status":"ACTIVE"})
-        edit(x["group"],{"status":"ACTIVE"})
-        time.sleep(3)
-        job["stage"]="verify_children"
-        for iteration in range(4):
-            s=snap(x,read(x,kind))
-            job["children"]=s
-            if s["state"]==["PAUSED","ACTIVE","ACTIVE"]:break
-            time.sleep(5)
-        require(s["state"]==["PAUSED","ACTIVE","ACTIVE"] and
-            not set(s["effective"]).intersection({"DISAPPROVED","WITH_ISSUES","ARCHIVED","DELETED"}),"not_ready")
-        if when: require(s["start"]==[when],"schedule")
-        if kind=="new":
-            require(s["goals"]==[0],"broad")
-            require(when==at and job["prior"]["state"]==["ACTIVE"]*5,"protect")
-        job["stage"]="enable_campaign"
-        edit(x["campaign"],{"status":"ACTIVE"})
-        job["stage"]="final"
-        for iteration in range(4):
-            time.sleep(3+iteration)
-            after=snap(x,read(x,kind))
-            job["after"]=after
-            if after["state"]==["ACTIVE"]*3:break
-        require(after["state"]==["ACTIVE"]*3 and not set(after["effective"]).intersection({"DISAPPROVED","WITH_ISSUES"}),"status")
-        if when:require(after["start"]==[when],"time")
-        if kind=="new":
-            require(after["goals"]==[0] and after["start"]==[at],"goal")
-            job["stage"]="stop_previous"
-            old=p["legacy"]
-            before=snap(old,read(old,"legacy"))
-            require(before["state"]==["ACTIVE"]*5,"prior_status")
-            edit(old["campaign"],{"status":"PAUSED"})
-            for iteration in range(5):
-                time.sleep(3+iteration)
-                prior=snap(old,read(old,"legacy"))
-                job["prior_final"]=prior
-                if prior["state"][0]=="PAUSED" and prior["effective"][0]=="PAUSED":break
-            require(prior["state"][0]=="PAUSED" and prior["effective"][0]=="PAUSED","prior")
-
-    def jade():
-        x=dict(p["jade"])
-        job["stage"]="album"
-        actual=node(x["ad"],"campaign_id,adset_id,creative{id}")
-        require(actual["campaign_id"]==x["campaign"] and actual["adset_id"]==x["group"],"parents")
-        x["creative"]=actual["creative"]["id"]
-        job["attached"]=x["creative"]
-        def verify_creative(key,original=False):
-            cr=node(key,"object_story_id,effective_object_story_id,call_to_action_type,page_welcome_message")
-            ids={cr[k] for k in ("object_story_id","effective_object_story_id") if cr.get(k)}
-            require(ids=={x["story"]} and cr.get("call_to_action_type")=="MESSAGE_PAGE","story")
-            g=greeting_check(cr.get("page_welcome_message"))
-            job["greeting"]=[g.get("complete_match"),g.get("reminder_disabled")]
-            if original:
-                require(g.get("complete_match"),"original_greeting")
-            else:
-                require(g.get("digest")==p["current_greeting"] and g.get("template_id_match") and g.get("reminder_disabled") is True,"greeting_changed")
-        verify_creative(x["creative"])
-        job["stage"]="check_draft"
-        state=snap(x,read(x,"mess"))
-        job["before"]=state
-        require(state["state"]==["PAUSED"]*3,"not_paused")
-        require(not set(state["effective"]).intersection({"DISAPPROVED","WITH_ISSUES"}),"review")
-        job["stage"]="verify_post"
-        post=c._request("GET","/"+x["story"],params={"fields":"id,is_published,attachments{media_type}"},
-                        access_token=c.settings.meta_page_access_token or None)
-        require(post["id"]==x["story"] and post.get("is_published") is not False and
-                post["attachments"]["data"][0]["media_type"]=="album","post")
-        job["stage"]="schedule"
-        if state["start"]!=[at]:
-            edit(x["group"],{"start_time":at})
-            time.sleep(3)
-        for i in range(3):
-            after=snap(x,read(x,"mess"))
-            job["scheduled"]=after
-            if after["start"]==[at]:break
-            time.sleep(4)
-        require(after["start"]==[at] and after["state"]==["PAUSED"]*3,"time")
-        job["stage"]="current_creative"
-        verify_creative(x["creative"])
-        active(x,"mess",at)
-        verify_creative(x["creative"])
-    def reference():
-        template=p["manual"]
-        group=node(template["group"],"campaign_id,ad_set_goal,value_rules_applied,optimization_goal,promoted_object")
-        require(group["campaign_id"]==template["campaign"] and group.get("ad_set_goal",{}).get("type")==0 and
-                group.get("value_rules_applied") is False and group["promoted_object"]["pixel_id"]==p["pixel"] and
-                group["promoted_object"]["custom_event_type"]=="PURCHASE" and group["optimization_goal"]=="OFFSITE_CONVERSIONS","reference")
-    def festive():
-        job["stage"]="reference"
-        reference()
-        x=p["festive"]
-        job["stage"]="check"
-        rows=read(x,"festive")
-        before=snap(x,rows)
-        job["before"]=before
-        require(before["state"]==["ACTIVE"]*3 and before["goals"] in ([None],[0]),"scope")
-        cr=node(x["creative"],"object_story_spec,call_to_action_type")
-        spec=cr["object_story_spec"]
-        button=spec["video_data"]["call_to_action"]
-        require(spec["page_id"]==page and cr["call_to_action_type"]==button["type"]=="SHOP_NOW" and
-                button["value"]["link"]==x["url"],"button")
-        job["stage"]="set_broad"
-        if before["goals"]==[None]:
-            edit(x["group"],{"ad_set_goal":{"type":0}})
-            time.sleep(3)
-        job["stage"]="verify"
-        for i in range(4):
-            after=snap(x,read(x,"festive"))
-            job["after"]=after
-            if after["goals"]==[0]:break
-            time.sleep(4)
-        require(after["goals"]==[0] and before["state"]==after["state"] and after["start"]==before["start"],"goal")
-    def cream():
-        job["stage"]="reference"
-        reference()
-        old=p["legacy"]
-        x=dict(p["new"])
-        job["stage"]="prior"
-        job["prior"]=snap(old,read(old,"legacy"))
-        require(job["prior"]["state"]==["ACTIVE"]*5,"prior")
-        require(old["budget_old"]==x["budget"] and x["name"]!=old["name"],"scope")
-        def creative(key,shared):
-            cr=node(key,"object_story_spec,call_to_action_type")
-            spec=cr["object_story_spec"]
-            data=spec["link_data"]
-            cards=data["child_attachments"]
-            require(spec["page_id"]==page and sha(data["message"])==x["copy"] and len(cards)==3
-                    and [v["image_hash"] for v in cards]==x["hashes"] and data["link"]==x["url"]
-                    and sha([v["name"] for v in cards])==x["titles"]
-                    and all(v["link"]==x["url"] and v["call_to_action"]["type"]=="SHOP_NOW" for v in cards),"cards")
-            if shared:
-                act=data.get("call_to_action") or {}
-                job["button"]={"ad":cr.get("call_to_action_type"),"link":act.get("type"),"cards":len(cards)}
-                require("SHOP_NOW" in (cr.get("call_to_action_type"),act.get("type")) and
-                        (act.get("value") or {}).get("link",x["url"])==x["url"],"shared_button")
-            return data
-        base=creative(old["creative"],False)
-        job["stage"]="check_duplicates"
-        result=c._request("GET","/"+c.ad_account_id+"/campaigns",params=dict(fields="id,name,status",limit=100))
-        require(not any(v["name"]==x["name"] for v in result["data"]),"duplicate")
-        job["stage"]="creative"
-        button=dict(type="SHOP_NOW",value=dict(link=x["url"]))
-        cards=[dict(image_hash=card["image_hash"],name=card["name"],link=x["url"],call_to_action=button)
-               for card in base["child_attachments"]]
-        payload=dict(name=x["ad_name"]+"_CR",object_story_spec={"page_id":page,"link_data":{
-            "message":base["message"],"link":x["url"],"call_to_action":button,"child_attachments":cards,
-            "multi_share_end_card":False,"multi_share_optimized":False}},contextual_multi_ads={"enroll_status":"OPT_OUT"})
-        x["creative"]=create("adcreatives",payload)
-        job["stage"]="verify_button"
-        creative(x["creative"],True)
-        job["stage"]="campaign"
-        x["campaign"]=create("campaigns",dict(name=x["name"],objective="OUTCOME_SALES",buying_type="AUCTION",
-             special_ad_categories=[],bid_strategy="LOWEST_COST_WITHOUT_CAP",status="PAUSED",daily_budget=x["budget"]))
-        job["stage"]="group"
-        c.settings.meta_thailand_beneficiary_id=os.getenv("META_THAILAND_UNIVERSAL_BENEFICIARY_ID","")
-        c.settings.meta_thailand_payer_id=os.getenv("META_THAILAND_UNIVERSAL_PAYER_ID","")
-        target=dict(geo_locations=dict(countries=["TH"]),age_min=25,age_max=44,genders=[2],publisher_platforms=["facebook"],
-                      facebook_positions=["feed"],targeting_automation={"advantage_audience":0})
-        group=dict(name=x["name"]+" - Facebook Feed",campaign_id=x["campaign"],status="PAUSED",billing_event="IMPRESSIONS",
-               optimization_goal="OFFSITE_CONVERSIONS",destination_type="WEBSITE",ad_set_goal={"type":0},
-               targeting=target,promoted_object={"pixel_id":p["pixel"],"custom_event_type":"PURCHASE"})
-        group["start_time"]=at
-        x["group"]=create("adsets",c._apply_regional_regulation_requirements(group))
-        job["stage"]="ad"
-        x["ad"]=create("ads",dict(name=x["ad_name"],adset_id=x["group"],status="PAUSED",
-               creative={"creative_id":x["creative"]},contextual_multi_ads={"enroll_status":"OPT_OUT"}))
-        time.sleep(4)
-        job["stage"]="proof"
-        before=snap(x,read(x,"new"))
-        job["draft"]=before
-        require(before["state"]==["PAUSED"]*3 and before["goals"]==[0],"proof")
-        creative(x["creative"],True)
-        active(x,"new",at)
-    for key,action in [("album",jade),("video",festive),("carousel",cream)]:
-        if key not in p["jobs"]:continue
-        job=out["jobs"][key]={"verified":False,"changes":[],"created":{},"stage":"before"}
+    result=check_identity(c)
+    out={"observed":int(time.time()),"schema":"release-review-v1","items":{}}
+    plan=json.loads(p["records"])
+    for key,rec in plan.items():
         try:
-            ready()
-            action()
-            job.update(verified=True,stage="complete")
+            path="/"+rec["campaign"]
+            require(re.fullmatch(r"/[1-9]\d{5,23}",path),"id")
+            fields=("id,account_id,status,effective_status,daily_budget,stop_time,objective,"
+                    "adsets.limit(5){id,campaign_id,status,effective_status,start_time,end_time,lifetime_budget,"
+                    "optimization_goal,destination_type"+(",ad_set_goal,value_rules_applied" if key!="album" else "")+"},"
+                    "ads.limit(5){id,adset_id,status,effective_status,creative{id,call_to_action_type}}")
+            row=c._request("GET",path,params={"fields":fields})
+            require(row["id"]==rec["campaign"] and row["account_id"]==p["account"],"profile")
+            for child in ("adsets","ads"):
+                require(not row[child].get("paging",{}).get("next"),"count")
+            sets={g["id"]:g for g in row["adsets"]["data"]}
+            ads={a["id"]:a for a in row["ads"]["data"]}
+            require(set(sets)==set(rec["groups"]) and set(ads)==set(rec["ads"]),"children")
+            root=dict(status=row["status"],effective=row.get("effective_status"),day=row.get("daily_budget"),
+                      end=row.get("stop_time"),groups=[])
+            for gid,aid in zip(rec["groups"],rec["ads"]):
+                g,a=sets[gid],ads[aid]
+                require(g["campaign_id"]==row["id"] and a["adset_id"]==gid and a["creative"]["id"]==rec["creative"],"links")
+                root["groups"].append(dict(status=g["status"],effective=g.get("effective_status"),
+                    start=g.get("start_time"),end=g.get("end_time"),goal=(g.get("ad_set_goal") or {}).get("type"),
+                    rules=g.get("value_rules_applied"),ad=a["status"],delivery=a.get("effective_status"),
+                    button=a["creative"].get("call_to_action_type"),optimization=g["optimization_goal"],destination=g["destination_type"]))
+            if key=="album":
+                info=creative_summary(c,rec["creative"])
+                require(info["object_story_id"]==info["effective_object_story_id"]==rec["story"],"post")
+                root.update(greeting=info["greeting"].get("digest")==rec["digest"],
+                        reminder_disabled=info["greeting"].get("reminder_disabled"))
+            out["items"][key]=root
         except Exception as exc:
-            job.update(problem=reason(exc),codes=re.findall(r"\b(?:sub)?code=\d+",str(exc)))
-            if isinstance(exc,MetaApiError) and re.match(r"Meta API loi \(4\d\d\):",str(exc)):
-                clean=str(exc)[:300]
-                if not re.search(r"(?i)https?://|access.token|bearer|[\w-]{36,}|\d{10,}",clean):job["message"]=clean
-            if isinstance(exc,ValueError) and re.fullmatch("[a-z_]{1,36}",str(exc)): job["failure"]=str(exc)
-        job["checked"]=int(time.time())
+            out["items"][key]=dict(error=reason(exc),codes=re.findall(r"\b(?:sub)?code=\d+",str(exc)))
     return out
 
 
-
 def execute(p):
-    if p.get("op")=="fixed_sales_schedule":
-        blob=json.dumps(p,ensure_ascii=False,separators=(",",":"),sort_keys=True).encode()
-        if hashlib.sha256(blob).hexdigest()!="5c2d0474d707b410144ab9e6a59814ccf0ed371a3230a3e0d7ae9fc0090d1053" or time.time()>=p["expires"]:
-            raise ValueError("Denied")
-        return bounded_changes(client_for(p),p)
+    if p.get("op")=="inspect" and p.get("view")=="specific_release":
+        raw=json.dumps(p,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()
+        if hashlib.sha256(raw).hexdigest()!="6ed63407c7a9bb1dea56d210e54fca136e01c0f877f6e1a083cda798ae270bdd" or time.time()>=p["expires"]:raise ValueError("Denied")
+        return release_read(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
