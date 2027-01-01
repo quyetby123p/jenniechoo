@@ -106,6 +106,8 @@ def test_new_draft_only_writes_paused_children_and_exact_story(monkeypatch):
                promoted_object={"page_id": "20000"}, targeting={"geo_locations": {"countries": ["TH"]}})}
     writes = []
     def request(method, path, **kwargs):
+        if method == "GET" and path.endswith("/previews"):
+            return {"data": [{"body": "<button>Send message</button>"}]}
         if method == "GET":
             return items[path]
         writes.append((method, path, kwargs["data"]))
@@ -144,6 +146,10 @@ def test_new_draft_only_writes_paused_children_and_exact_story(monkeypatch):
     items["/80001/adsets"] = {"data": []}
     assert draft(client, dict(resume, budget=500000))["stage"] == "verify_campaign"
     assert len(writes) == 4
+    for missing in (None, "NO_BUTTON", "SHOP_NOW"):
+        with patch.dict(items["/80002"], call_to_action_type=missing):
+            failed = draft(client, resume)
+            assert not failed["verified"] and failed["stage"] == "verify_creative" and len(writes) == 4
     assert draft(client, resume)["verified"]
     assert [w[1] for w in writes[4:]] == ["/act_10000/adsets", "/act_10000/ads"]
     assert writes[4][2]["campaign_id"] == "80001" and writes[5][2]["creative"]["creative_id"] == "80002"
@@ -157,6 +163,10 @@ def test_new_draft_only_writes_paused_children_and_exact_story(monkeypatch):
     assert [w[1] for w in writes[6:]] == ["/act_10000/adcreatives", "/act_10000/ads"]
     assert writes[6][2]["call_to_action"]=={"type":"MESSAGE_PAGE","value":{"app_destination":"MESSENGER"}}
     assert writes[7][2]["adset_id"]=="80003"
+    with patch("app.jc_reel_draft.feed_buttons",return_value={"confirmed":False}):
+        pending=draft(client,p)
+        assert not pending["verified"] and pending["stage"]=="verify_cta_preview"
+        assert len(pending["created"]["ads"])==1 and writes[-1][2]["status"]=="PAUSED"
 
 
 def test_greeting_compares_content_id_and_separate_followup():
@@ -243,6 +253,8 @@ def test_extend_verifies_before_writing_and_reuses_original_creative(monkeypatch
                                              effective_status="PAUSED", creative=items["/40004"])])
     writes = []
     def request(method,path,**kwargs):
+        if method == "GET" and path.endswith("/previews"):
+            return {"data": [{"body": "<button>Send message</button>"}]}
         if method == "GET":
             return items[path]
         writes.append((method,path,kwargs["data"]))
@@ -262,9 +274,73 @@ def test_extend_verifies_before_writing_and_reuses_original_creative(monkeypatch
                 assert not bridge.execute(p)["verified"]
                 assert not writes
         successful = bridge.execute(p)
-    assert successful["verified"] and successful["original_unchanged"]
+    assert successful["verified"] and successful["original_unchanged"] and successful["previews"][0]["confirmed"]
     assert successful["created"] == {"adsets":["50001"],"ads":["50002"],"creatives":[]}
     assert [entry[:2] for entry in writes] == [("POST","/act_10000/adsets"),("POST","/act_10000/ads")]
     assert all(entry[2]["status"]=="PAUSED" and "daily_budget" not in entry[2] for entry in writes)
     assert writes[0][2]["campaign_id"] == "40001"
     assert writes[1][2]["creative"] == {"creative_id":"40004"} and writes[1][2]["adset_id"]=="50001"
+
+
+def test_message_feed_checks_only_linked_ad():
+    c = Mock()
+    c.settings.meta_page_id="12345"
+    c.settings.meta_ad_account_id="23456"
+    p=dict(op="inspect", view="mess_feed", days=1, reference="345678", diagnose="456789",
+           reel="567890", story="12345_678901")
+    ad=dict(id=p["reference"],account_id="23456",adset_id="70000",status="ACTIVE",
+            effective_status="ACTIVE",creative=dict(id=p["diagnose"]))
+    group=dict(id="70000",account_id="23456",destination_type="MESSENGER",promoted_object=dict(page_id="12345"))
+    cr=dict(id=p["diagnose"],account_id="23456",object_story_id=p["story"],video_id=p["reel"],call_to_action_type="MESSAGE_PAGE")
+    cases={"/345678":ad,"/70000":group,"/456789":cr}
+    seen=[]
+    def get(method,path,params):
+        assert method=="GET"
+        if path=="/345678/previews":
+            seen.append(params["ad_format"])
+            return dict(data=[dict(body='<button><span>Gửi tin nhắn</span></button>')])
+        return cases[path]
+    c._request.side_effect=get
+    with patch.object(bridge,"client_for",return_value=c):
+        assert bridge.execute(p)["verified"]
+        assert seen==["MOBILE_FEED_STANDARD","DESKTOP_FEED_STANDARD"]
+        for node,key,bad in ((ad,"account_id","33333"),(group,"destination_type","WEBSITE"),
+                             (cr,"object_story_id","12345_00000"),(cr,"video_id","666666")):
+            with patch.dict(node,{key:bad}),pytest.raises(ValueError):
+                bridge.execute(p)
+        assert len(seen)==2
+        with patch.dict(cr,call_to_action_type=None):
+            assert not bridge.execute(p)["verified"]
+
+
+def test_feed_never_confirms_from_caption_or_noninteractive_content():
+    for raw in ('<p>Send message</p>', '<div>Gửi tin nhắn</div>', '<button>Buy</button>',
+                '<script>Send Message</script>', '<button disabled>Send Message</button>',
+                '<div hidden><a href="/">Send message</a></div>',
+                '<a href="/" style="display: none">Send message</a>', '<input value="Send message">'):
+        assert bridge._preview_controls(raw)[0]!="send_message"
+    assert bridge._preview_controls('<div role="button" aria-label="ส่งข้อความ"></div>')[0]=="send_message"
+
+
+def test_feed_only_reads_official_preview_no_credentials(monkeypatch):
+    from unittest.mock import MagicMock
+    c=Mock()
+    reply=MagicMock()
+    reply.__enter__.return_value=reply
+    reply.status_code=200
+    reply.headers={"Content-Type":"text/html"}
+    reply.iter_content.return_value=[b'<a href="/"><span>Send Message</span></a>']
+    fetch=Mock(return_value=reply)
+    monkeypatch.setattr(bridge.requests,"get",fetch)
+    def frame(url):
+        return dict(data=[dict(body='<iframe src="'+url+'"></iframe>')])
+    for url in ["https://example.org/ads/api/preview_iframe.php?d=test",
+                "https://www.facebook.com/other?d=test","http://www.facebook.com/ads/api/preview_iframe.php?d=test"]:
+        c._request.return_value=frame(url)
+        assert not bridge.feed_buttons(c,"345678")["confirmed"]
+    fetch.assert_not_called()
+    c._request.side_effect=[frame("https://www.facebook.com/ads/api/preview_iframe.php?d=private"),RuntimeError("private")]
+    result=bridge.feed_buttons(c,"345678")
+    assert result["formats"]["MOBILE_FEED_STANDARD"]=="send_message" and not result["confirmed"]
+    assert "private" not in str(result)
+    assert fetch.call_args.kwargs==dict(allow_redirects=False,stream=True,timeout=(4,10))
