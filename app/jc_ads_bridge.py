@@ -306,7 +306,65 @@ def inspect(c, p):
     return result
 
 
+def scoped_reel_inspection(c,p):
+    from app.jc_reel_draft import require,read_node
+    stamp=datetime.now(ZoneInfo("Asia/Ho_Chi_Minh"))
+    result=dict(schema="scoped-reel-read",observed=stamp.isoformat(),issues=[])
+    f="account_id,status,effective_status"
+    ad=read_node(c,p["ad"],f+",campaign_id,adset_id,creative{id}")
+    require(ad["account_id"]==p["account"] and ad["adset_id"]==p["group"] and ad["campaign_id"]==p["camp"]
+        and ad["creative"]["id"]==p["creative"],"ad")
+    result.update(ad=ad["status"],effective=ad["effective_status"])
+    try:
+        camp=read_node(c,p["camp"],f+",daily_budget")
+        group=read_node(c,p["group"],f+",campaign_id,promoted_object,destination_type")
+        require(group["account_id"]==camp["account_id"]==p["account"] and group["campaign_id"]==p["camp"]
+            and group["promoted_object"]["page_id"]==p["page"] and group["destination_type"]=="MESSENGER","parents")
+        result.update(campaign=camp["effective_status"],budget=int(camp["daily_budget"]),group=group["effective_status"])
+    except Exception as exc:result["issues"].append(["parents",reason(exc)])
+    try:
+        obj=read_node(c,p["creative"],"account_id,object_story_spec,effective_object_story_id,page_welcome_message")
+        spec=obj["object_story_spec"]
+        v=spec["video_data"]
+        require(obj["account_id"]==p["account"] and spec["page_id"]==p["page"],"owner")
+        result.update(creative_ok=v["video_id"]==p["reel"] and (v.get("call_to_action") or {}).get("type")=="MESSAGE_PAGE"
+           and obj.get("effective_object_story_id")!=p["story"] and hashlib.sha256(v["message"].strip().encode()).hexdigest()==p["caption"]
+           and greeting_check(obj.get("page_welcome_message") or v.get("page_welcome_message")).get("digest")==p["welcome"])
+    except Exception as exc:result["issues"].append(["creative",reason(exc)])
+    try:
+        data=c._request("GET","/"+p["ad"]+"/insights",params={"fields":"ad_id,spend,impressions","level":"ad","date_preset":"today"})["data"]
+        result["rows"]=len(data)
+        if data:
+            row,=data
+            require(row["ad_id"]==p["ad"] and row["date_start"]==row["date_stop"]==str(stamp.date()),"date")
+            result.update(spend=int(row["spend"]),impressions=int(row["impressions"]))
+    except Exception as exc:result["issues"].append(["stats",reason(exc)])
+    def clean(raw):
+        if not isinstance(raw,str):return None
+        raw=re.sub(r"(?i)https?://\S+|[\w.]+@[\w.]+|\b\w{30,}\b|\d{8,}","[ref]",raw)
+        if re.search("(?i)bearer|access.token|cookie|app.secret",raw):return None
+        return raw[:450]
+    for name in ("issues_info","ad_review_feedback","failed_delivery_checks","updated_time"):
+        try:
+            row=read_node(c,p["ad"],name)
+            val=row.get(name)
+            if name=="issues_info":
+                result["reasons"]=[{k:clean(str(v)) for k,v in item.items() if k in
+                  ("error_code","error_summary","error_message","error_type","level","blame_field","error_subcode")} for item in (val or [])[:5]]
+            if name=="ad_review_feedback" and isinstance(val,dict):
+                result["review"]={k:[clean(str(b)) for b in bset.values() if isinstance(b,str)][:5] for k,bset in val.items() if k in ("global","placement_specific") and isinstance(bset,dict)}
+            if name=="failed_delivery_checks" and isinstance(val,list):
+                result["checks"]=[{k:clean(str(v)) for k,v in item.items() if k in ("summary","description","title","code","level","message")} for item in val[:4] if isinstance(item,dict)]
+            if name=="updated_time" and val:result["updated"]=clean(val)
+        except Exception as exc:result["issues"].append([name,reason(exc)])
+    return result
+
 def execute(p):
+    if p.get("op")=="inspect" and p.get("view")=="scoped_reel_inspection":
+        digest=hashlib.sha256(json.dumps(p,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        if not hmac.compare_digest(digest,"35935c843c44abf4490838dc90871960e9e2176edeed39ce087d99f9690f76e7") or not p["expires"]-900<=time.time()<p["expires"]:
+            raise ValueError("Scope")
+        return scoped_reel_inspection(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
