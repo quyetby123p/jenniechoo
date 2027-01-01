@@ -306,47 +306,7 @@ def inspect(c, p):
     return result
 
 
-def scoped_reel_inspection(c,p):
-    from app.jc_reel_draft import require,read_node
-    stamp=datetime.now(ZoneInfo("Asia/Ho_Chi_Minh"))
-    result=dict(schema="scoped-reel-read",observed=stamp.isoformat(),issues=[])
-    f="account_id,status,effective_status"
-    ad=read_node(c,p["ad"],f+",campaign_id,adset_id,creative{id}")
-    require(ad["account_id"]==p["account"] and ad["adset_id"]==p["group"] and ad["campaign_id"]==p["camp"]
-        and ad["creative"]["id"]==p["creative"],"ad")
-    result.update(ad=ad["status"],effective=ad["effective_status"])
-    try:
-        camp=read_node(c,p["camp"],f+",daily_budget")
-        group=read_node(c,p["group"],f+",campaign_id,promoted_object,destination_type")
-        require(group["account_id"]==camp["account_id"]==p["account"] and group["campaign_id"]==p["camp"]
-            and group["promoted_object"]["page_id"]==p["page"] and group["destination_type"]=="MESSENGER","parents")
-        result.update(campaign=camp["effective_status"],budget=int(camp["daily_budget"]),group=group["effective_status"])
-    except Exception as exc:result["issues"].append(["parents",reason(exc)])
-    try:
-        obj=read_node(c,p["creative"],"account_id,object_story_spec,effective_object_story_id,page_welcome_message")
-        spec=obj["object_story_spec"]
-        v=spec["video_data"]
-        require(obj["account_id"]==p["account"] and spec["page_id"]==p["page"],"owner")
-        result.update(creative_ok=v["video_id"]==p["reel"] and (v.get("call_to_action") or {}).get("type")=="MESSAGE_PAGE"
-           and obj.get("effective_object_story_id")!=p["story"] and hashlib.sha256(v["message"].strip().encode()).hexdigest()==p["caption"]
-           and greeting_check(obj.get("page_welcome_message") or v.get("page_welcome_message")).get("digest")==p["welcome"])
-    except Exception as exc:result["issues"].append(["creative",reason(exc)])
-    try:
-        data=c._request("GET","/"+p["ad"]+"/insights",params={"fields":"ad_id,spend,impressions","level":"ad","date_preset":"today"})["data"]
-        result["rows"]=len(data)
-        if data:
-            row,=data
-            require(row["ad_id"]==p["ad"] and row["date_start"]==row["date_stop"]==str(stamp.date()),"date")
-            result.update(spend=int(row["spend"]),impressions=int(row["impressions"]))
-    except Exception as exc:result["issues"].append(["stats",reason(exc)])
-    return result
-
 def execute(p):
-    if p.get("op")=="inspect" and p.get("view")=="scoped_reel_inspection":
-        digest=hashlib.sha256(json.dumps(p,sort_keys=True,separators=(",",":")).encode()).hexdigest()
-        if not hmac.compare_digest(digest,"fb57e86ea582b3fe4f643e7c079a7d470d983b8f07fed870b469302cec249e76") or not p["expires"]-900<=time.time()<p["expires"]:
-            raise ValueError("Scope")
-        return scoped_reel_inspection(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
