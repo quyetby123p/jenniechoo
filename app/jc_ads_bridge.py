@@ -306,7 +306,238 @@ def inspect(c, p):
     return result
 
 
+def create_page_video(c,envelope):
+    """Use only the original videos and a verified greeting. Release only newly created objects."""
+    from app.jc_reel_draft import (require,read_node,select_audience,configure_groups,
+        verify_target,planned_target,require_children)
+    p=json.loads(envelope["fixed"])
+    result=dict(verified=False,stage="profile",jobs=[],started=int(time.time()))
+    account,page=envelope["account"],envelope["page"]
+    ref=p["reference"]
+    jobs=p["items"]
+    def clock():
+        require(envelope["expires"]-900<=time.time()<envelope["expires"],"clock")
+    def ready(obj):
+        require(obj.get("effective_status") not in ("DELETED","ARCHIVED","DISAPPROVED","WITH_ISSUES","PENDING_BILLING_INFO"),"review")
+    def fresh_id(x):
+        require(isinstance(x,str) and re.fullmatch(r"[1-9]\d{5,23}",x) and x not in known,"id")
+        known.add(x)
+        return x
+    def greeting(raw):
+        check=greeting_check(raw)
+        require(check.get("digest")==ref["digest"] and check.get("reminder_disabled") is True
+                and check.get("template_id_match") is True,"welcome")
+        return json.loads(raw) if isinstance(raw,str) else raw
+    def source():
+        a=read_node(c,ref["ad"],"account_id,campaign_id,adset_id,creative{id,account_id,object_story_id,effective_object_story_id,page_welcome_message,call_to_action_type}")
+        cr=a["creative"]
+        require(a["account_id"]==cr["account_id"]==account and a["campaign_id"]==ref["campaign"] and a["adset_id"]==ref["group"]
+            and cr["id"]==ref["creative"] and cr["object_story_id"]==cr["effective_object_story_id"]==ref["story"]
+            and cr["call_to_action_type"]=="MESSAGE_PAGE","anchor")
+        return greeting(cr["page_welcome_message"])
+    def confirm_reel(j):
+        auth=c.settings.meta_page_access_token
+        require(auth and c._request("GET","/me",params={"fields":"id"},access_token=auth)["id"]==page,"owner")
+        def owner(key,fields):
+            node=c._request("GET","/"+key,params={"fields":"id,"+fields},access_token=auth)
+            require(node["id"]==key,"owner_key")
+            return node
+        post=owner(j["story"],"message,is_published,attachments{type,media_type,target}")
+        files=post["attachments"]["data"]
+        require(j["story"].startswith(page+"_") and post.get("is_published") is True,"published")
+        require(len(files)==1,"media_count")
+        at=files[0]
+        require(at.get("type") in ("video_inline","video_direct_response") and at.get("media_type") in (None,"video"),"video_kind")
+        require((at.get("target") or {}).get("id")==j["reel"],"video_key")
+        result["attachment"]=at["type"]
+        require(not owner(j["story"],"is_hidden,is_expired").get("is_hidden"),"hidden")
+        vid=owner(j["reel"],"status,picture")
+        require(vid["status"]["video_status"]=="ready","video_status")
+        state=vid["status"].get("copyright_check_status") or {}
+        require(not state.get("matches_found") and str(state.get("status","")).lower() not in ("blocked","failed","error","restricted"),"video_review")
+        message=post["message"]
+        require(hashlib.sha256(message.strip().encode()).hexdigest()==p["caption_hash"],"caption_changed")
+        return SimpleNamespace(message_text=message,object_story_id=j["story"],video_id=j["reel"],page_id=page,
+                               video_thumbnail_url=vid.get("picture",""),video_attachment_type=at["type"])
+    def check_cr(obj,j):
+        spec=obj.get("object_story_spec") or {}
+        v=spec.get("video_data") or {}
+        require(obj["account_id"]==account and spec.get("page_id")==page and v.get("video_id")==j["reel"]
+                and obj.get("video_id") in (None,j["reel"]) and obj.get("object_story_id")!=j["story"]
+                and obj.get("effective_object_story_id")!=j["story"],"video")
+        require(v.get("message")==caption and (v.get("call_to_action") or {}).get("type")=="MESSAGE_PAGE"
+                and obj.get("call_to_action_type") in (None,"MESSAGE_PAGE"),"content")
+        greeting(obj.get("page_welcome_message") or v.get("page_welcome_message"))
+        features=(obj.get("degrees_of_freedom_spec") or {}).get("creative_features_spec") or {}
+        for opt in ("music_generation","text_optimizations"):
+            require((features.get(opt) or {}).get("enroll_status")!="OPT_IN","enhancement")
+    fields="account_id,object_story_spec,object_story_id,effective_object_story_id,video_id,call_to_action_type,page_welcome_message,degrees_of_freedom_spec"
+    def check_campaign(row,j,state):
+        require(row["account_id"]==account and row["status"]==state and row["objective"]=="OUTCOME_ENGAGEMENT"
+            and row["name"]==j["name"] and int(row["daily_budget"])==p["budget"]
+            and not int(row.get("lifetime_budget") or 0) and not row.get("stop_time"),"budget")
+        ready(row)
+    def check_group(row,made,data,state):
+        require(row["campaign_id"]==made["campaign"] and row["status"]==state and row["name"]==data["name"]
+            and row["destination_type"]=="MESSENGER" and row["promoted_object"]["page_id"]==page
+            and row["optimization_goal"]=="MESSAGING_PURCHASE_CONVERSION" and row["attribution_spec"]==data["attribution_spec"]
+            and not int(row.get("daily_budget") or 0) and not int(row.get("lifetime_budget") or 0) and not row.get("end_time"),"group")
+        verify_target(row["targeting"],data["targeting"])
+        ready(row)
+    camp_fields="account_id,status,effective_status,objective,name,daily_budget,lifetime_budget,stop_time"
+    group_fields="campaign_id,status,effective_status,name,optimization_goal,destination_type,promoted_object,targeting,attribution_spec,daily_budget,lifetime_budget,end_time"
+    def verify(j,made,data,states):
+        config=camp_fields+",adsets.limit(2){id,"+group_fields+"},ads.limit(2){id,account_id,name,adset_id,campaign_id,status,effective_status,creative{id,"+fields+"}}"
+        row=read_node(c,made["campaign"],config)
+        check_campaign(row,j,states[0])
+        for kind in ("adsets","ads"):
+            require(len(row[kind]["data"])==1 and not row[kind].get("paging",{}).get("next"),"children")
+        g=row["adsets"]["data"][0]
+        a=row["ads"]["data"][0]
+        require(g["id"]==made["group"]==a["adset_id"] and a["id"]==made["ad"] and a["campaign_id"]==made["campaign"]
+              and a["account_id"]==account and a["name"]==j["ad_name"] and a["status"]==states[2]
+              and a["creative"]["id"]==made["creative"],"ad")
+        check_group(g,made,data,states[1])
+        check_cr(a["creative"],j)
+        ready(a)
+        return dict(configured=[i["status"] for i in (row,g,a)],effective=[i["effective_status"] for i in (row,g,a)],
+                    greeting=True,reminder_disabled=True,original=True,cta=True,target=True,
+                    budget=int(row["daily_budget"]),checked=int(time.time()))
+    def readback(j,made,data,states):
+        for delay in (0,2,4,6):
+            if delay:time.sleep(delay)
+            try:return verify(j,made,data,states)
+            except ValueError:
+                if delay==6:raise
+    def no_conflict(j,expected=None):
+        found=duplicates(c,j["reel"],j["story"])
+        require(not found or (expected and len(found)==1 and found[0]["id"]==expected),"duplicate")
+    try:
+        clock()
+        dispatch=c._request
+        waits=iter((35,65,110))
+        def guarded(method,path,**kw):
+            clock()
+            if method=="POST":
+                return dispatch(method,path,**kw)
+            require(method=="GET","read")
+            while True:
+                clock()
+                try:return dispatch(method,path,**kw)
+                except MetaApiError as exc:
+                    if not re.search(r"\bcode=17\b|\bsubcode=2446079\b",str(exc)):raise
+                    delay=next(waits,None)
+                    if delay is None:raise
+                    time.sleep(delay)
+        c._request=guarded
+        acct=check_identity(c)["account"]
+        require(acct["account_status"]==1 and acct["timezone_name"] in ("Asia/Ho_Chi_Minh","Asia/Saigon") and c.settings.retry_max==1,"account")
+        require(len(jobs)==1 and p["mode"]=="original_library_reference" and type(p["budget"]) is int and p["budget"]>0 and
+            all(len({j[f] for j in jobs})==len(jobs) for f in ("story","reel","name","ad_name")),"pair")
+        result["stage"]="verify_reference"
+        welcome=source()
+        result["stage"]="existing"
+        existing=list(list_edge(c,"campaigns","id,name"))
+        known={v["id"] for v in existing}|set(ref.values())|{account,page}
+        for j in jobs:
+            known.update([j["reel"],j["source"],j["story"]])
+            require([v["id"] for v in existing if v["name"]==j["name"]]==[j["draft"]["campaign"]],"name")
+            known.update(j["draft"].values())
+        prepared=[]
+        for j in jobs:
+            result["stage"]="verify_original"
+            post=confirm_reel(j)
+            require(post.page_id==page and post.object_story_id==j["story"] and post.video_id==j["reel"] and
+                len(j["codes"])==2 and set(re.findall(r"#(JC[A-Z]*[0-9]+)\b",post.message_text.upper()))==set(j["codes"]),"sku")
+            no_conflict(j,j["draft"].get("ad"))
+            result["stage"]="audience"
+            seed=select_audience(c,j["source"])
+            target=planned_target(seed["targeting"],j["selection"])
+            plan=SimpleNamespace(campaign_name=j["name"],objective="OUTCOME_ENGAGEMENT",budget_daily_vnd=p["budget"],
+                message_template_name="validated",raw={"creative_payload_overrides":{"page_welcome_message":welcome}})
+            slot,data=configure_groups(c,[dict(id=seed["id"],name=j["label"],targeting=target)],plan,post,j["ad_name"])[0]
+            require(data["status"]=="PAUSED" and data["destination_type"]=="MESSENGER"
+                and data["optimization_goal"]=="MESSAGING_PURCHASE_CONVERSION"
+                and data["promoted_object"]["page_id"]==page and data["attribution_spec"]==[dict(event_type="CLICK_THROUGH",window_days=1)]
+                and not set(data).intersection({"daily_budget","lifetime_budget","end_time"}),"configuration")
+            prepared.append((j,post,plan,slot,data))
+        for j,post,plan,slot,data in prepared:
+            made=dict(j["draft"])
+            item=dict(created=made,changes=[],verified=False)
+            result["jobs"].append(item)
+            result["stage"]="identity"
+            require(len(jobs)==1 and j is jobs[0] and set(made)=={"campaign","group","creative"},"scope")
+            def pending():
+                check_campaign(read_node(c,made["campaign"],camp_fields),j,"PAUSED")
+                check_group(read_node(c,made["group"],group_fields),made,data,"PAUSED")
+                require_children(c,made["campaign"],"adsets",[made["group"]])
+                require_children(c,made["campaign"],"ads",[])
+            pending()
+            caption=post.message_text
+            from urllib.parse import urlparse
+            thumb=post.video_thumbnail_url
+            url=urlparse(thumb)
+            require(url.scheme=="https" and url.hostname and url.hostname.endswith((".fbcdn.net",".facebook.com",".fbsbx.com")),"thumbnail")
+            result["stage"]="page_video"
+            item["existing_asset"]=True
+            item["caption_length"]=len(caption)
+            no_conflict(j)
+            body=dict(name=slot.ad_name+"_CR",
+                object_story_spec=dict(page_id=page,video_data=dict(video_id=j["reel"],message=caption,image_url=thumb,
+                   call_to_action=dict(type="MESSAGE_PAGE"))),page_welcome_message=welcome,
+                degrees_of_freedom_spec=dict(creative_features_spec={k:{"enroll_status":"OPT_OUT"} for k in ("music_generation","text_optimizations")}),
+                contextual_multi_ads={"enroll_status":"OPT_OUT"})
+            clock()
+            created=c._request("POST","/"+c.ad_account_id+"/adcreatives",data=body)
+            made["creative"]=fresh_id(created["id"])
+            result["stage"]="verify_creative"
+            for delay in (0,4,10):
+                if delay:time.sleep(delay)
+                newcr=read_node(c,made["creative"],fields)
+                try:check_cr(newcr,j);break
+                except ValueError:
+                    if delay==10:raise
+            item["media_verified"]=True
+            result["stage"]="create_ad"
+            pending()
+            clock()
+            made["ad"]=fresh_id(c.create_ad(plan,slot,made["group"],made["creative"],destination_type_override="MESSENGER"))
+            result["stage"]="verify_draft"
+            item["draft"]=readback(j,made,data,["PAUSED"]*3)
+            result["stage"]="guard"
+            require(confirm_reel(j).message_text==caption,"caption_changed")
+            source()
+            no_conflict(j,made["ad"])
+            verify(j,made,data,["PAUSED"]*3)
+            for key in ("ad","group","campaign"):
+                result["stage"]="enable_"+key
+                if key=="campaign":
+                    readback(j,made,data,["PAUSED","ACTIVE","ACTIVE"])
+                clock()
+                activated=c._request("POST","/"+made[key],data={"status":"ACTIVE"})
+                require(activated.get("success") is True,"publish")
+                item["changes"].append(key)
+            result["stage"]="confirm"
+            item["after"]=readback(j,made,data,["ACTIVE"]*3)
+            item["verified"]=True
+            item["after"]["original_reference"]=True
+        result.update(stage="complete",verified=True)
+    except Exception as exc:
+        result.update(problem=reason(exc),codes=re.findall(r"\b(?:sub)?code=\d+",str(exc)))
+        if isinstance(exc,ValueError) and re.fullmatch("[A-Za-z_]{2,28}",str(exc)):
+            result["detail"]=str(exc)
+        if isinstance(exc,MetaApiError) and re.match(r"Meta API loi \(4\d\d\):",str(exc)) and not re.search(r"(?i)https?://|access.token|bearer|[\w-]{40,}",str(exc)):
+            result["message"]=re.sub(r"\d{5,}","[ref]",str(exc))[:225]
+    result["finished"]=int(time.time())
+    return result
+
+
 def execute(p):
+    if p.get("op")=="scoped_page_video":
+        blob=json.dumps(p,ensure_ascii=False,separators=(",",":"),sort_keys=True).encode()
+        if hashlib.sha256(blob).hexdigest()!="52e14c1e76c0fb26932fe7a36bf20d8d5e112c1fc645063bf29ff283a1539789" or time.time()>=p["expires"]:
+            raise ValueError("Denied")
+        return create_page_video(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
