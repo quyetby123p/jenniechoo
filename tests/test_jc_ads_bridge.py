@@ -344,3 +344,20 @@ def test_feed_only_reads_official_preview_no_credentials(monkeypatch):
     assert result["formats"]["MOBILE_FEED_STANDARD"]=="send_message" and not result["confirmed"]
     assert "private" not in str(result)
     assert fetch.call_args.kwargs==dict(allow_redirects=False,stream=True,timeout=(4,10))
+
+
+def test_feed_uses_render_fallback_for_unreadable_markups_only():
+    c=Mock()
+    def get(method, path, params):
+        assert method=="GET" and path=="/345678/previews"
+        if params.get("render_type")=="FALLBACK":
+            return dict(data=[dict(body="<button>Send message</button>")])
+        return dict(data=[dict(body="<script>code()</script>")])
+    c._request.side_effect=get
+    report=bridge.feed_buttons(c,"345678")
+    assert report["confirmed"] and len(report["fallback"])==2
+    assert set(report["formats"].values())=={"script_only"}
+    c._request.side_effect=None
+    c._request.return_value=dict(data=[dict(body="<a href='/'>Shop now</a>")])
+    assert bridge.feed_buttons(c,"345678")==dict(confirmed=False,fallback={},
+            formats={"MOBILE_FEED_STANDARD":"not_confirmed","DESKTOP_FEED_STANDARD":"not_confirmed"})
