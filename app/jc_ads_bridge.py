@@ -368,17 +368,30 @@ def _preview_controls(html):
     return ("not_confirmed" if doc.controls else "unreadable"), doc.frames
 
 
-def _feed_button(c, ad, placement):
+def _preview_markup(html):
+    # A noninteractive label or script is evidence of an incomplete render, never a button.
+    state, frames = _preview_controls(html)
+    if state == "unreadable":
+        if re.search(r"(?i)<(?:script|noscript)\b", html):
+            state = "script_only"
+        if re.search(r"(?i)>\s*(?:send message|gửi tin nhắn|ส่งข้อความ)\s*<", html):
+            state = "label_only"
+    return state, frames
+
+
+def _feed_button(c, ad, placement, fallback=False):
     from urllib.parse import urlsplit
     limit = 2000000
-    rows = c._request("GET", "/" + ad + "/previews",
-                      params={"ad_format": placement, "locale": "en_US", "fields": "body"})
+    params = {"ad_format": placement, "locale": "en_US", "fields": "body"}
+    if fallback:
+        params["render_type"] = "FALLBACK"
+    rows = c._request("GET", "/" + ad + "/previews", params=params)
     if len(rows.get("data") or []) != 1 or rows.get("paging", {}).get("next"):
         return "unavailable"
     html = rows["data"][0].get("body") or ""
     if len(html) > limit:
         return "unreadable"
-    state, frames = _preview_controls(html)
+    state, frames = _preview_markup(html)
     if not frames:
         return state
     if len(frames) != 1:
@@ -397,20 +410,27 @@ def _feed_button(c, ad, placement):
             if len(buf) + len(chunk) > limit:
                 return "unreadable"
             buf.extend(chunk)
-    inner, _ = _preview_controls(buf.decode("utf-8", "replace"))
+    inner, _ = _preview_markup(buf.decode("utf-8", "replace"))
     return inner
 
 
 def feed_buttons(c, ad):
     if not isinstance(ad, str) or not re.fullmatch(r"[1-9]\d{4,24}", ad):
         raise ValueError("Ad")
-    results = {}
+    results, secondary = {}, {}
     for placement in _FEEDS:
         try:
             results[placement] = _feed_button(c, ad, placement)
         except Exception as exc:
             results[placement] = reason(exc)
-    return {"formats": results, "confirmed": all(results[k] == "send_message" for k in _FEEDS)}
+        if results[placement] in ("script_only", "unreadable", "label_only"):
+            try:
+                secondary[placement] = _feed_button(c, ad, placement, fallback=True)
+            except Exception as exc:
+                secondary[placement] = reason(exc)
+    return {"formats": results, "fallback": secondary,
+            "confirmed": all(results[k] == "send_message" or secondary.get(k) == "send_message"
+                             for k in _FEEDS)}
 
 
 def message_button(c, p):
