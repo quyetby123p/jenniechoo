@@ -306,11 +306,142 @@ def inspect(c, p):
     return result
 
 
+# Never return preview HTML, signed iframe URLs or customer text to the caller.
+_FEEDS = ("MOBILE_FEED_STANDARD", "DESKTOP_FEED_STANDARD")
+_BUTTON_NAMES = {"send message", "send a message", "gửi tin nhắn", "ส่งข้อความ"}
+
+
+def _preview_controls(html):
+    """Only inspect actionable elements. Ignore captions, scripts and hidden markup."""
+    from html.parser import HTMLParser
+
+    class Preview(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.frames, self.stack, self.controls = [], [], []
+
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            style = re.sub(r"\s+", "", a.get("style") or "").lower()
+            hidden = (tag in {"script", "template", "noscript", "style", "head"} or
+                      "disabled" in a or "hidden" in a or a.get("aria-hidden") == "true" or
+                      a.get("aria-disabled") == "true" or "display:none" in style or
+                      "visibility:hidden" in style or bool(self.stack and self.stack[-1][1]))
+            control = None
+            if not hidden:
+                if tag == "iframe" and a.get("src"):
+                    self.frames.append(a["src"])
+                if (tag == "button" or a.get("role") == "button" or
+                        (tag == "a" and a.get("href")) or
+                        (tag == "input" and a.get("type") in ("button", "submit"))):
+                    control = [a.get("aria-label") or a.get("value") or "", []]
+                    self.controls.append(control)
+            if tag not in {"area","base","br","col","embed","hr","img","input","link",
+                           "meta","param","source","track","wbr"}:
+                if len(self.stack) >= 256:
+                    raise ValueError("Preview depth")
+                self.stack.append((tag, hidden, control))
+
+        def handle_endtag(self, tag):
+            for i in range(len(self.stack)-1, -1, -1):
+                if self.stack[i][0] == tag:
+                    del self.stack[i:]
+                    break
+
+        def handle_data(self, data):
+            for _, hidden, control in reversed(self.stack):
+                if hidden:
+                    return
+                if control is not None:
+                    control[1].append(data)
+                    return
+
+    doc = Preview()
+    doc.feed(html)
+    doc.close()
+    if doc.frames:
+        return "frame", doc.frames
+    for label, chunks in doc.controls:
+        text = label or " ".join(chunks)
+        if " ".join(text.casefold().split()) in _BUTTON_NAMES:
+            return "send_message", []
+    return ("not_confirmed" if doc.controls else "unreadable"), doc.frames
+
+
+def _feed_button(c, ad, placement):
+    from urllib.parse import urlsplit
+    limit = 2000000
+    rows = c._request("GET", "/" + ad + "/previews",
+                      params={"ad_format": placement, "locale": "en_US", "fields": "body"})
+    if len(rows.get("data") or []) != 1 or rows.get("paging", {}).get("next"):
+        return "unavailable"
+    html = rows["data"][0].get("body") or ""
+    if len(html) > limit:
+        return "unreadable"
+    state, frames = _preview_controls(html)
+    if not frames:
+        return state
+    if len(frames) != 1:
+        return "ambiguous"
+    url = frames[0]
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or parts.netloc not in ("www.facebook.com", "business.facebook.com")
+            or parts.path != "/ads/api/preview_iframe.php" or not parts.query):
+        return "unsupported_frame"
+    # This is the read-only iframe issued by the Marketing API. Never forward credentials.
+    with requests.get(url, allow_redirects=False, stream=True, timeout=(4, 10)) as resp:
+        if resp.status_code != 200 or "text/html" not in resp.headers.get("Content-Type", "").lower():
+            return "unavailable"
+        buf = bytearray()
+        for chunk in resp.iter_content(32768):
+            if len(buf) + len(chunk) > limit:
+                return "unreadable"
+            buf.extend(chunk)
+    inner, _ = _preview_controls(buf.decode("utf-8", "replace"))
+    return inner
+
+
+def feed_buttons(c, ad):
+    if not isinstance(ad, str) or not re.fullmatch(r"[1-9]\d{4,24}", ad):
+        raise ValueError("Ad")
+    results = {}
+    for placement in _FEEDS:
+        try:
+            results[placement] = _feed_button(c, ad, placement)
+        except Exception as exc:
+            results[placement] = reason(exc)
+    return {"formats": results, "confirmed": all(results[k] == "send_message" for k in _FEEDS)}
+
+
+def message_button(c, p):
+    """Check only an account-owned Messenger ad tied to the specified Page story."""
+    from app.jc_reel_draft import read_node, require
+    ad = read_node(c, p["reference"], "account_id,adset_id,status,effective_status,creative{id}")
+    require(ad["account_id"] == c.settings.meta_ad_account_id and
+            ad["creative"]["id"] == p["diagnose"], "ad")
+    group = read_node(c, ad["adset_id"], "account_id,promoted_object,destination_type")
+    page = c.settings.meta_page_id
+    require(group["account_id"] == ad["account_id"] and group["destination_type"] == "MESSENGER"
+            and group["promoted_object"]["page_id"] == page, "destination")
+    cr = read_node(c, p["diagnose"], "account_id,object_story_id,effective_object_story_id,"
+                   "call_to_action_type,video_id")
+    stories = {cr[k] for k in ("object_story_id", "effective_object_story_id") if cr.get(k)}
+    require(cr["account_id"] == ad["account_id"] and re.fullmatch(page + r"_\d+", p["story"])
+            and stories == {p["story"]} and (not cr.get("video_id") or cr["video_id"] == p["reel"]), "story")
+    previews = feed_buttons(c, ad["id"])
+    recorded = cr.get("call_to_action_type")
+    return dict(schema="mess-feed-v1", observed=datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).isoformat(),
+                destination=group["destination_type"], status=ad["status"], effective=ad["effective_status"],
+                cta=recorded, previews=previews, verified=recorded == "MESSAGE_PAGE" and previews["confirmed"])
+
+
 def execute(p):
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
     if p["op"] == "inspect":
+        if p.get("view") == "mess_feed":
+            return message_button(client_for(p), p)
         if p.get("view") == "collection_history":
             from app.jc_collection_history import history
             return history(client_for(p), p)
