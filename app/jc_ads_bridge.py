@@ -306,7 +306,99 @@ def inspect(c, p):
     return result
 
 
+def scoped_reel_inspection(c,p):
+    """Read only one approved post, its pending objects, and possible matching Page posts."""
+    now=datetime.now(ZoneInfo("Asia/Ho_Chi_Minh"))
+    page=p["page"]
+    story=p["story"]
+    auth=c.settings.meta_page_access_token
+    def require(ok):
+        if not ok:raise ValueError("identity")
+    def get(key,fields,owner=True,**kw):
+        node=c._request("GET","/"+key,params=dict(fields=fields,**kw),access_token=auth if owner else None)
+        if "/" not in key:require(node["id"]==(page if key=="me" else key))
+        return node
+    require(auth and get("me","id")["id"]==page)
+    require(re.fullmatch(page+r"_\d+",story) and "ADVERTISE" in get(c.ad_account_id,"id,user_tasks").get("user_tasks",[]))
+    out=dict(schema="scoped-reel-read",observed=now.isoformat(),issues=[])
+    def read(key,fn):
+        try:out[key]=fn()
+        except Exception as exc:out["issues"].append([key,reason(exc)])
+    def label(value):
+        return value if isinstance(value,str) and re.fullmatch(r"[a-zA-Z_]{2,55}",value) else None
+    def eligible(key,owner=True):
+        node=get(key,"id,is_eligible_for_promotion,promotable_id",owner)
+        data=dict(eligible=node.get("is_eligible_for_promotion"),same_id=node.get("promotable_id")==key)
+        try:data["promotion"]=label(get(key,"id,promotion_status",owner).get("promotion_status"))
+        except Exception:pass
+        return data
+    def matches(raw):
+        msg=re.sub("[^A-Z0-9]"," ",(raw.get("message") or "").upper())
+        return all(re.search(r"\b"+k+r"\b",msg) for k in p["pair"])
+    def published():
+        r=get(story,"id,message,is_published,attachments{type,media_type,target}")
+        a,=r["attachments"]["data"]
+        return dict(published=r.get("is_published"),pair=matches(r),inline=a.get("type")=="video_inline",original=a.get("target",{}).get("id")==p["reel"])
+    def status():
+        r=get(p["reel"],"id,status").get("status") or {}
+        return dict(video=label(r.get("video_status")),copyright=label((r.get("copyright_check_status") or {}).get("status")),
+                    processing=label((r.get("processing_phase") or {}).get("status")))
+    def pending():
+        camp=get(p["camp"],"id,account_id,status,effective_status,daily_budget,adsets.limit(2){id,status,effective_status,promoted_object,destination_type},ads.limit(2){id,status}",False)
+        require(camp["account_id"]==p["account"])
+        groups=camp.get("adsets") or {}
+        group,=groups["data"]
+        require(not groups.get("paging",{}).get("next") and group["id"]==p["group"] and group["promoted_object"]["page_id"]==page)
+        return dict(campaign=label(camp["status"]),group=label(group["status"]),budget=int(camp["daily_budget"]),destination=label(group["destination_type"]),ads=len(camp.get("ads",{}).get("data",[])))
+    def media():
+        r=get(p["creative"],"id,account_id,object_story_id,effective_object_story_id,video_id,object_type,call_to_action_type",False)
+        require(r.get("account_id")==p["account"])
+        return dict(type=label(r.get("object_type")),story=r.get("object_story_id")==story==r.get("effective_object_story_id"),
+                    video=r.get("video_id")==p["reel"],cta=label(r.get("call_to_action_type")))
+    def others():
+        since=(now-timedelta(days=p["days"]-1)).replace(hour=0,minute=0,second=0,microsecond=0)
+        seen=set()
+        result=dict(since=since.isoformat(),count=0,complete=False,found=False,other=[])
+        kw=dict(since=int(since.timestamp()),until=int(now.timestamp()),limit=40)
+        for _ in range(6):
+            rows=get(page+"/posts","id,created_time,message,permalink_url,attachments{media_type,type}",**kw)
+            for r in rows["data"]:
+                key=r["id"]
+                require(re.fullmatch(page+r"_\d+",key))
+                if key in seen or not since<=datetime.fromisoformat(r["created_time"])<=now:continue
+                seen.add(key)
+                result["count"]+=1
+                if key==story:result["found"]=True
+                elif matches(r):
+                    item=dict(story=key,created=r["created_time"])
+                    try:item.update(eligible(key))
+                    except Exception:pass
+                    result["other"].append(item)
+            paging=rows.get("paging") or {}
+            if not paging.get("next"):
+                result["complete"]=True
+                break
+            kw["after"]=paging["cursors"]["after"]
+        return result
+    read("post",published)
+    read("owner",lambda:eligible(story))
+    read("reference",lambda:eligible(p["reference"]))
+    read("video",status)
+    read("pending",pending)
+    read("creative",media)
+    read("page",others)
+    read("visibility",lambda:{k:v for k,v in get(story,"id,is_hidden,is_expired").items() if k in ("is_hidden","is_expired") and isinstance(v,bool)})
+    read("advertiser",lambda:eligible(story,False))
+    read("duplicates",lambda:len(duplicates(c,p["reel"],story)))
+    out["finished"]=int(time.time())
+    return out
+
 def execute(p):
+    if p.get("op")=="inspect" and p.get("view")=="scoped_reel_inspection":
+        digest=hashlib.sha256(json.dumps(p,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        if not hmac.compare_digest(digest,"ecd582487984b4cef3336519753dde3523f2a85a7d1a011a9a2f39be0af01b4d") or not p["expires"]-900<=time.time()<p["expires"]:
+            raise ValueError("Scope")
+        return scoped_reel_inspection(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
