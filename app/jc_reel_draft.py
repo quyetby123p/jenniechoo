@@ -12,7 +12,7 @@ from app.campaign_planner import _campaign_name, build_non_jc_hashtag_suffix
 from app.exceptions import MetaApiError
 from app.media_owner import normalize_media_owner
 from app.models import AudienceSlot
-from app.jc_ads_bridge import check_identity, duplicates, original, reason
+from app.jc_ads_bridge import check_identity, duplicates, original, reason, feed_buttons
 
 
 def require(valid, name):
@@ -198,16 +198,21 @@ def extend(c, p):
         row = read_node(c, ad, "status,name,adset_id,creative{id}")
         require(row["status"] == "PAUSED" and row["adset_id"] == group and row["name"] == name
                 and row["creative"]["id"] == base["creative"], stage)
+        stage = "verify_cta_preview"
+        preview = feed_buttons(c, ad)
+        require(preview["confirmed"], stage)
         stage = "verify_unchanged"
         require(verify_anchor(c, p, plan, data) == before, stage)
         require(read_node(c, base["adset"], "name,targeting") == original_group, stage)
         return dict(verified=True, status="PAUSED", created=made, reused_creative=base["creative"], delivery=delivery,
+                    cta="MESSAGE_PAGE", previews=[preview],
                     campaign=base["campaign"], name=before["name"], budget=int(before["daily_budget"]),
                     previous_adset=base["adset"], previous_ad=base["ad"], original_unchanged=True,
                     ad_name=name, audience=slot.label, story=p["story"], destination=new_group["destination_type"],
                     optimization=new_group["optimization_goal"], attribution=new_group["attribution_spec"])
     except Exception as exc:
         return dict(verified=False, created=made, stage=stage, problem=reason(exc),
+                    previews=[preview] if "preview" in locals() else [],
                     codes=re.findall(r"\b(?:sub)?code=\d+", str(exc)))
 
 
@@ -259,8 +264,8 @@ def draft(c, p):
         made["creatives"].append(creative)
         stage = "verify_creative"
         recorded = checked_story(c, creative, post)
-        require(recorded in (None, "MESSAGE_PAGE"), stage)
-        windows = []
+        require(recorded == "MESSAGE_PAGE", stage)
+        windows, previews = [], []
         for slot, data in groups:
             stage = "adset"
             # One create only. Never retry with a different destination.
@@ -277,7 +282,10 @@ def draft(c, p):
             row = read_node(c, ad, "name,adset_id,status,creative{id}")
             require(row["status"] == "PAUSED" and row["adset_id"] == group
                     and row["creative"]["id"] == creative and row["name"] == ad_name, stage)
-        return dict(verified=True, created=made, status="PAUSED", name=saved["name"], budget=int(saved["daily_budget"]),
+            stage = "verify_cta_preview"
+            previews.append(feed_buttons(c, ad))
+            require(previews[-1]["confirmed"], stage)
+        return dict(verified=True, created=made, status="PAUSED", previews=previews, name=saved["name"], budget=int(saved["daily_budget"]),
                     story=post.object_story_id, ad_name=ad_name, audiences=[slot.label for slot, _ in groups],
                     destination="MESSENGER", template=plan.message_template_name,
                     requested_click_days=1, attribution_readback=windows, cta=recorded)
@@ -286,6 +294,8 @@ def draft(c, p):
         # Return the IDs of only this attempt for inspection and cleanup.
         detail = re.findall(r"\b(?:sub)?code=\d+", str(exc))
         failed = dict(verified=False, created=made, stage=stage, problem=reason(exc), codes=detail)
+        if "previews" in locals():
+            failed["previews"] = previews
         if "recorded" in locals():
             failed["cta"] = recorded
         if isinstance(exc, MetaApiError) and re.match(r"Meta API loi \(4\d\d\):", str(exc)):
