@@ -455,7 +455,204 @@ def message_button(c, p):
                 cta=recorded, previews=previews, verified=recorded == "MESSAGE_PAGE" and previews["confirmed"])
 
 
+def paired_image_activation(c, envelope):
+    """Single-use, expiring request. Only new paused objects can be released."""
+    from html import unescape
+    from urllib.parse import urlsplit, unquote
+    p = json.loads(envelope["fixed"])
+    account, page = envelope["account"], envelope["page"]
+    home, entries = p["home"], p["items"]
+    made=p["made"]
+    hashes=p["hashes"]
+    group=dict(name=p["name"]+" | Feed + Stories")
+    out = dict(verified=False, stage="profile", created=made, proofs={}, enabled=[], started=int(time.time()))
+    def need(ok, msg):
+        if not ok:
+            raise ValueError(msg)
+    def clock():
+        need(envelope["expires"] - 1200 <= time.time() < envelope["expires"], "expired")
+    def node(k, fields):
+        need(re.fullmatch(r"[1-9][0-9]{4,23}", k), "key")
+        r=c._request("GET", "/"+k, params={"fields":"id,account_id,"+fields})
+        need(r["id"]==k and r["account_id"]==account,"identity")
+        return r
+    def clean(r):
+        need(r["effective_status"] not in ("DELETED","ARCHIVED","WITH_ISSUES","PENDING_BILLING_INFO","DISAPPROVED"),"delivery")
+    def record(r):
+        return [r["status"],r["effective_status"]]
+    def check_image(key,index):
+        cr=node(key,"object_story_spec,call_to_action_type,url_tags")
+        spec=cr["object_story_spec"]
+        d=spec["link_data"]
+        ct=d.get("call_to_action") or {}
+        data=entries[index]
+        need(spec["page_id"]==page and d["image_hash"]==hashes[index] and not d.get("child_attachments"),"photo")
+        need(d["message"].strip()==data["body"].strip() and d["name"]==data["title"],"copy")
+        need(cr.get("call_to_action_type")==ct.get("type")=="SHOP_NOW","cta")
+        need(d.get("link")==home and not cr.get("url_tags") and (ct.get("value") or {}).get("link")==home,"home")
+        return dict(link=d["link"],button=ct["type"],button_link=(ct.get("value") or {}).get("link",d["link"]),
+                    explicit=bool((ct.get("value") or {}).get("link")),photo=True,page=True,caption=True)
+    def confirm(states):
+        fields=("name,status,effective_status,objective,daily_budget,lifetime_budget,spend_cap,stop_time,"
+                "adsets.limit(3){id,name,status,effective_status,campaign_id,daily_budget,lifetime_budget,end_time,"
+                "destination_type,optimization_goal,promoted_object,targeting,ad_set_goal,value_rules_applied,value_rule_set_id,attribution_spec},"
+                "ads.limit(4){id,campaign_id,name,adset_id,status,effective_status,creative{id}}")
+        r=node(made["campaign"],fields)
+        clean(r)
+        need(r["name"]==p["name"] and r["objective"]=="OUTCOME_SALES" and int(r["daily_budget"])==p["budget"]
+             and not int(r.get("lifetime_budget") or 0) and not int(r.get("spend_cap") or 0) and not r.get("stop_time"),"budget")
+        for edge,ids in (("adsets",[made["group"]]),("ads",made["ads"])):
+            rows=r[edge]
+            need(len(rows["data"])==len(ids) and not rows.get("paging",{}).get("next")
+                 and {x["id"] for x in rows["data"]}==set(ids),"structure")
+        g=r["adsets"]["data"][0]
+        clean(g)
+        need(g["campaign_id"]==r["id"] and g["name"]==group["name"] and not g.get("end_time")
+             and not int(g.get("daily_budget") or 0) and not int(g.get("lifetime_budget") or 0),"group")
+        need(g["optimization_goal"]=="OFFSITE_CONVERSIONS" and g["destination_type"]=="WEBSITE"
+             and g["promoted_object"]["pixel_id"]==p["pixel"] and g["promoted_object"]["custom_event_type"]=="PURCHASE","pixel")
+        need(g.get("ad_set_goal",{}).get("type")==0 and g.get("value_rules_applied") is False and not g.get("value_rule_set_id"),"lifecycle")
+        t=g["targeting"]
+        need(t["geo_locations"]["countries"]==["TH"] and t["genders"]==[2] and t["age_min"]==25 and t["age_max"]==65
+             and t.get("age_range")==[25,54] and t["targeting_automation"]["advantage_audience"]==1
+             and not any(t.get(k) for k in ("flexible_spec","interests","custom_audiences","excluded_custom_audiences","behaviors")),"audience")
+        need(set(t["publisher_platforms"])=={"facebook","instagram"} and t["facebook_positions"]==["feed"]
+             and t["instagram_positions"]==["story"],"placements")
+        attrib={v["event_type"]:v["window_days"] for v in g["attribution_spec"]}
+        need(attrib.get("CLICK_THROUGH")==7 and attrib.get("VIEW_THROUGH")==1,"attribution")
+        snapshot=dict(campaign=record(r),group=record(g),ads=[],checks=[],budget=r["daily_budget"],end=False,
+                      website=True,purchase=True,lifecycle=0,rules=False,placements=True,ages=t["age_range"],attribution=attrib)
+        for n,key in enumerate(made["ads"]):
+            a=next(v for v in r["ads"]["data"] if v["id"]==key)
+            need(a["campaign_id"]==r["id"] and a["adset_id"]==g["id"] and a["name"]==entries[n]["name"]
+                 and a["creative"]["id"]==made["creatives"][n],"attached")
+            clean(a)
+            snapshot["ads"].append(record(a))
+            snapshot["checks"].append(check_image(made["creatives"][n],n))
+        out["last"]=snapshot
+        need([r["status"],g["status"]]+[a[0] for a in snapshot["ads"]]==states,"states")
+        return snapshot
+    def preview(key,fmt,n,variant):
+        q={"ad_format":fmt,"fields":"body","locale":"en_US"}
+        if variant==1: q["render_type"]="FALLBACK"
+        if variant==2:
+            key=made["creatives"][n]
+            q["locale"]="th_TH"
+        res=c._request("GET","/"+key+"/previews",params=q)
+        need(len(res.get("data",[]))==1 and not res.get("paging",{}).get("next"),"preview")
+        markup=res["data"][0]["body"]
+        need(0<len(markup)<2000000,"markup")
+        _,frames=_preview_controls(markup)
+        if frames:
+            need(len(frames)==1,"ambiguous")
+            u=urlsplit(frames[0])
+            need(u.scheme=="https" and u.netloc in ("www.facebook.com","business.facebook.com") and
+                 u.path=="/ads/api/preview_iframe.php" and u.query,"frame")
+            with requests.get(frames[0],allow_redirects=False,stream=True,timeout=(5,12)) as resp:
+                need(resp.status_code==200 and "text/html" in resp.headers.get("Content-Type","").lower(),"unavailable")
+                raw=bytearray()
+                for part in resp.iter_content(32768):
+                    need(len(raw)+len(part)<4194304,"size")
+                    raw.extend(part)
+                markup=raw.decode("utf-8","replace")
+        data=unquote(unescape(markup)).replace("\\/","/").replace('\\"','"').replace("\\u002F","/").replace("\\u002f","/")
+        code=entries[n]["codes"][0]
+        product=code in data or entries[n]["title"].rsplit(" ",2)[0] in data
+        shop=bool(re.search(r'(?i)(?:[>"]\s*(?:shop now|mua ngay|เลือกซื้อเลย|ซื้อเลย)\s*[<"]|"(?:call_to_action_type|cta_type|type)"\s*:\s*"SHOP_NOW")',data))
+        dest=urlsplit(home).netloc in data
+        blocked=bool(re.search(r"(?i)ad cannot be previewed|unable to generate preview|preview isn't available|this ad can't be shown|invalid creative|error generating preview",data))
+        opaque=bool(frames and not (product or shop or dest or blocked) and "<script" in data and len(data)>500)
+        return dict(frame=bool(frames),product=product,shop=shop,host=dest,blocked=blocked,opaque=opaque,confirmed=bool(shop and product and dest and not blocked))
+    def enable(k):
+        clock()
+        need(k in made["ads"]+[made["group"],made["campaign"]] and k not in out["enabled"],"scope")
+        need(c._request("POST","/"+k,data={"status":"ACTIVE"}).get("success") is True,"release")
+        out["enabled"].append(k)
+        if k==made["campaign"]:
+            out["activated"]=int(time.time())
+    try:
+        clock()
+        ident=check_identity(c)
+        need(ident["account"]["id"]=="act_"+account and ident["page"]["id"]==page and ident["account"]["account_status"]==1
+             and ident["account"]["timezone_name"] in ("Asia/Ho_Chi_Minh","Asia/Saigon") and len(entries)==2,"profile")
+        need(re.fullmatch(r"https://[a-zA-Z0-9.-]+/",home) and len({j["name"] for j in entries})==2,"destination")
+        ref=p["reference"]
+        out["stage"]="anchor"
+        g=node(ref["group"],"campaign_id,optimization_goal,promoted_object,ad_set_goal,value_rules_applied,value_rule_set_id")
+        need(g["campaign_id"]==ref["camp"] and g["promoted_object"]["pixel_id"]==p["pixel"]
+             and g["promoted_object"]["custom_event_type"]=="PURCHASE" and g["optimization_goal"]=="OFFSITE_CONVERSIONS"
+             and g["ad_set_goal"]["type"]==0 and g["value_rules_applied"] is False and not g.get("value_rule_set_id"),"anchor")
+        prior=node(ref["ad"],"campaign_id,adset_id,creative{object_story_spec,instagram_user_id}")
+        spec=prior["creative"].get("object_story_spec") or {}
+        need(prior["campaign_id"]==ref["camp"] and prior["adset_id"]==ref["group"] and spec.get("page_id")==page,"reference")
+        out["stage"]="duplicates"
+        codes=set(s for item in entries for s in item["codes"])
+        need(len(made["ads"])==len(made["creatives"])==len(hashes)==2,"scope")
+        need(len(set([made["campaign"],made["group"],*made["creatives"],*made["ads"]]))==6,"pair")
+        for row in list_edge(c,"campaigns","id,name,status"):
+            if row["id"]!=made["campaign"]:
+                need(row["name"]!=p["name"] and not (row.get("status")=="ACTIVE" and any(x in re.sub("[^A-Z0-9]","",row["name"].upper()) for x in codes)),"duplicate")
+        for row in list_edge(c,"ads","id,name,status,creative{id,image_hash}"):
+            if row["id"] not in made["ads"] and row.get("status")=="ACTIVE":
+                need(not any(x in re.sub("[^A-Z0-9]","",row["name"].upper()) for x in codes)
+                     and (row.get("creative") or {}).get("image_hash") not in hashes,"active_duplicate")
+        out["stage"]="proof"
+        out["draft"]=confirm(["PAUSED"]*4)
+        out["stage"]="preview"
+        for n,k in enumerate(made["ads"]):
+            checks=out["proofs"][k]={}
+            for fmt in ("MOBILE_FEED_STANDARD","DESKTOP_FEED_STANDARD","INSTAGRAM_STORY"):
+                attempts=checks[fmt]=[]
+                for variant in range(3):
+                    try:
+                        score=preview(k,fmt,n,variant)
+                    except Exception as ex:
+                        score=dict(confirmed=False,error=reason(ex))
+                    attempts.append(score)
+                    if score["confirmed"] or score.get("blocked"):
+                        break
+        for checks in out["proofs"].values():
+            for placement in ("MOBILE_FEED_STANDARD","INSTAGRAM_STORY"):
+                need(checks[placement][-1]["confirmed"],"preview")
+            # Feed is verified on mobile. Some desktop responses are empty script shells.
+            # A conflicting or readable desktop result always prevents release.
+            desktop=checks["DESKTOP_FEED_STANDARD"]
+            need(desktop[-1]["confirmed"] or (desktop[0].get("opaque") and all(
+                  x.get("opaque") or x.get("error") for x in desktop)),"desktop")
+        confirm(["PAUSED"]*4)
+        out["stage"]="enable_ads"
+        for k in made["ads"]:
+            enable(k)
+        out["stage"]="enable_group"
+        enable(made["group"])
+        time.sleep(3)
+        confirm(["PAUSED"]+["ACTIVE"]*3)
+        out["stage"]="enable_campaign"
+        enable(made["campaign"])
+        out["stage"]="readback"
+        time.sleep(6)
+        out["live"]=confirm(["ACTIVE"]*4)
+        if any(x[1]=="IN_PROCESS" for x in out["live"]["ads"]):
+            time.sleep(12)
+            out["live"]=confirm(["ACTIVE"]*4)
+        out.update(verified=True,stage="complete")
+    except Exception as ex:
+        out.update(problem=reason(ex),codes=re.findall(r"\b(?:sub)?code=\d+",str(ex)))
+        if isinstance(ex,(ValueError,KeyError)) and re.fullmatch(r"[a-z_]{1,42}",str(ex).strip("'")):
+            out["detail"]=str(ex).strip("'")
+        if isinstance(ex,MetaApiError):
+            out["fields"]=[v for v in ("instagram","targeting","identity","image","placement","url","budget","attribution","permission","creative","adset") if v in str(ex).lower()]
+    out["observed"]=int(time.time())
+    return out
+
+
+
 def execute(p):
+    if p.get("op")=="paired_image_activation":
+        blob=json.dumps(p,ensure_ascii=False,separators=(",",":"),sort_keys=True).encode()
+        if hashlib.sha256(blob).hexdigest()!="3f5500242206d219da52261e4f9401821c19d44072825d70837f3d8c197f1d9d" or time.time()>=p["expires"]:
+            raise ValueError("Denied")
+        return paired_image_activation(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
