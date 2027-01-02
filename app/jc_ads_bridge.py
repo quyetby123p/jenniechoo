@@ -455,61 +455,7 @@ def message_button(c, p):
                 cta=recorded, previews=previews, verified=recorded == "MESSAGE_PAGE" and previews["confirmed"])
 
 
-def hold_new_pair(c,envelope):
-    p=json.loads(envelope["fixed"])
-    out=dict(stage="identity",verified=False,attempted=False)
-    ids=p["made"]
-    def need(ok):
-        if not ok: raise ValueError("scope")
-    def state():
-        fields=("id,name,status,effective_status,account_id,daily_budget,"
-                "adsets.limit(3){id,status,effective_status},"
-                "ads.limit(4){id,adset_id,status,effective_status,creative{id}}")
-        root=c._request("GET","/"+ids["campaign"],params={"fields":fields})
-        need(root["id"]==ids["campaign"] and root["account_id"]==envelope["account"] and root["name"]==p["name"])
-        groups=root["adsets"]["data"]
-        ads=root["ads"]["data"]
-        need(len(groups)==1 and groups[0]["id"]==ids["group"] and len(ads)==2)
-        need({x["id"]:x["creative"]["id"] for x in ads}==dict(zip(ids["ads"],ids["creatives"]))
-             and all(x["adset_id"]==ids["group"] for x in ads))
-        return dict(campaign=[root["status"],root["effective_status"]],budget=root["daily_budget"],
-                    group=[groups[0]["status"],groups[0]["effective_status"]],
-                    ads=[[x["status"],x["effective_status"]] for x in sorted(ads,key=lambda z:z["id"])])
-    try:
-        out["before"]=state()
-        if out["before"]["campaign"][0]=="ACTIVE":
-            out["stage"]="hold"
-            need(envelope["expires"]-1200<=time.time()<envelope["expires"])
-            out["attempted"]=True
-            try:
-                out["success"]=c._request("POST","/"+ids["campaign"],data={"status":"PAUSED"}).get("success") is True
-                out["paused_at"]=int(time.time())
-            except Exception as e:
-                out["pause_error"]=reason(e)
-        out["stage"]="verify"
-        for delay in (2,3,5,7):
-            time.sleep(delay)
-            snap=out["after"]=state()
-            out["observed"]=int(time.time())
-            if snap["campaign"]==["PAUSED","PAUSED"] and not any(x[1]=="ACTIVE" for x in [snap["group"],*snap["ads"]]):break
-        out["unchanged"]=all(snap[k][0]==out["before"][k][0] for k in ["group"]) and snap["budget"]==out["before"]["budget"] and [x[0] for x in snap["ads"]]==[x[0] for x in out["before"]["ads"]]
-        out["verified"]=snap["campaign"]==["PAUSED","PAUSED"] and out["unchanged"]
-        out["stage"]="complete"
-        try:
-            out["today"]=c._request("GET","/"+ids["campaign"]+"/insights",params={"fields":"spend,impressions","date_preset":"today"})["data"]
-            out["as_of"]=int(time.time())
-        except Exception as exc:out["insights_error"]=reason(exc)
-    except Exception as e:
-        out["problem"]=reason(e)
-    return out
-
-
 def execute(p):
-    if p.get("op")=="hold_new_pair":
-        blob=json.dumps(p,ensure_ascii=False,separators=(",",":"),sort_keys=True).encode()
-        if hashlib.sha256(blob).hexdigest()!="d604b6a1d6b9e479a5f90e206bf42071f11e9913b14abb59785ecc87cf09cfde" or time.time()>=p["expires"]:
-            raise ValueError("Denied")
-        return hold_new_pair(client_for(p),p)
     if (not re.fullmatch(r"[1-9]\d{5,23}", p["reel"]) or type(p["days"]) is not int
             or not 1 <= p["days"] <= 45):
         raise ValueError("Request")
